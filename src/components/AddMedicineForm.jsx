@@ -8,6 +8,7 @@ import {
   formatExpiryLabel,
   getExpiryStatus,
 } from '../utils/batchUtils';
+import { useDialog } from '../context/DialogContext';
 
 export default function AddMedicineForm({
   inventory,
@@ -15,6 +16,7 @@ export default function AddMedicineForm({
   currentRecord,
   setCurrentRecord,
 }) {
+  const { showAlert, showConfirm } = useDialog();
   const [searchTerm, setSearchTerm] = useState('');
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [currentMedicine, setCurrentMedicine] = useState({
@@ -109,9 +111,13 @@ export default function AddMedicineForm({
     return Number((price * (100 - discount)) / 100).toFixed(2);
   };
 
-  const addMedicine = () => {
+  const addMedicine = async () => {
     if (!currentMedicine.medicineId || !selectedInventoryMed || currentMedicine.quantity <= 0) {
-      alert('Please select a medicine and enter quantity.');
+      await showAlert({
+        title: 'Select Medicine',
+        message: 'Please select a medicine and enter a valid quantity.',
+        type: 'warning',
+      });
       return;
     }
 
@@ -123,15 +129,22 @@ export default function AddMedicineForm({
     );
 
     if (shortfall > 0 || allocations.length === 0) {
-      alert(`Not enough stock! Available: ${totalAllocated} units`);
+      await showAlert({
+        title: 'Insufficient Stock',
+        message: `Not enough stock! Available: ${totalAllocated} units.`,
+        type: 'warning',
+      });
       return;
     }
 
     // Warn if any FEFO-allocated batch is expired
     if (allocations.some((a) => a.isExpired)) {
-      const proceedExpired = window.confirm(
-        'Warning: One or more allocated batches for this medicine are EXPIRED.\nDo you still want to dispense?'
-      );
+      const proceedExpired = await showConfirm({
+        title: 'Expired Batch Warning',
+        message: 'One or more allocated batches for this medicine are EXPIRED. Do you still want to dispense?',
+        confirmText: 'Dispense Anyway',
+        danger: true,
+      });
       if (!proceedExpired) return;
     }
 
@@ -145,11 +158,15 @@ export default function AddMedicineForm({
           : 0;
       if (disc > maxSafe && disc < 100) {
         const sellingPrice = Number(((alloc.retailPerUnit * (100 - disc)) / 100).toFixed(2));
-        const ok = window.confirm(
-          `Discount (${disc}%) exceeds the break-even margin (${maxSafe.toFixed(1)}%) for batch ${alloc.batchNumber}!\n` +
+        const ok = await showConfirm({
+          title: 'Below Break-Even Discount',
+          message:
+            `Discount (${disc}%) exceeds the break-even margin (${maxSafe.toFixed(1)}%) for batch ${alloc.batchNumber}!\n` +
             `Selling price (Rs.${sellingPrice.toFixed(2)}) is below purchase cost (Rs.${alloc.purchasePerUnit.toFixed(2)}).\n\n` +
-            `Do you want to proceed with this discount?`
-        );
+            `Do you want to proceed with this discount?`,
+          confirmText: 'Proceed',
+          danger: true,
+        });
         if (!ok) return;
         break;
       }
@@ -232,7 +249,7 @@ export default function AddMedicineForm({
                 setShowSuggestions(!!e.target.value);
               }}
               onFocus={() => setShowSuggestions(true)}
-              className="w-full pl-3.5 pr-9 py-2.5 border-2 border-slate-300 border-l-4 border-l-indigo-600 rounded-xl text-sm font-medium focus:ring-2 focus:ring-indigo-500 focus:border-indigo-600 outline-none bg-slate-50/50 focus:bg-white transition"
+              className="w-full pl-3.5 pr-9 py-2.5 border border-slate-300 rounded-xl text-sm font-medium focus:ring-2 focus:ring-[#009999] focus:border-[#009999] outline-none bg-slate-50/50 focus:bg-white transition"
               placeholder="e.g., Augmentin 625mg, Panadol..."
             />
             <div className="absolute inset-y-0 right-0 pr-3 flex items-center pointer-events-none text-slate-400">
@@ -349,7 +366,7 @@ export default function AddMedicineForm({
                   setCurrentMedicine({ ...currentMedicine, quantity: 1 });
                 }
               }}
-              className="w-full px-3 py-2.5 border-2 border-slate-300 border-l-4 border-l-indigo-600 rounded-xl text-sm font-bold text-center focus:ring-2 focus:ring-indigo-500 focus:border-indigo-600 outline-none bg-slate-50/50 focus:bg-white transition"
+              className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-sm font-bold text-center focus:ring-2 focus:ring-[#009999] focus:border-[#009999] outline-none bg-slate-50/50 focus:bg-white transition"
               placeholder="1"
             />
           </div>
@@ -380,12 +397,12 @@ export default function AddMedicineForm({
                   setCurrentMedicine({ ...currentMedicine, discount: Math.min(100, num) });
                 }
               }}
-              className={`w-full px-3 py-2.5 border-2 border-l-4 rounded-xl text-sm font-bold text-center focus:ring-2 focus:ring-indigo-500 focus:outline-none transition ${
+              className={`w-full px-3 py-2.5 border rounded-xl text-sm font-bold text-center focus:ring-2 focus:ring-[#009999] focus:outline-none transition ${
                 parseFloat(currentMedicine.discount) > maxSafeDiscount && parseFloat(currentMedicine.discount) < 100
-                  ? 'border-amber-400 border-l-amber-600 bg-amber-50/70 text-amber-800'
+                  ? 'border-amber-400 bg-amber-50/70 text-amber-800'
                   : parseFloat(currentMedicine.discount) >= 100
-                  ? 'border-rose-400 border-l-rose-600 bg-rose-50/70 text-rose-700'
-                  : 'border-slate-300 border-l-indigo-600 bg-slate-50/50 focus:bg-white focus:border-indigo-600'
+                  ? 'border-rose-400 bg-rose-50/70 text-rose-700'
+                  : 'border-slate-300 bg-slate-50/50 focus:bg-white focus:border-[#009999]'
               }`}
               placeholder="0"
             />
@@ -397,7 +414,7 @@ export default function AddMedicineForm({
           <label className="block text-xs font-semibold text-slate-700 mb-1">
             Final Rate/Unit (Rs.)
           </label>
-          <div className="px-3 py-2.5 bg-slate-100/80 border-2 border-slate-300 border-l-4 border-l-slate-600 rounded-xl text-sm font-bold text-slate-800 text-center">
+          <div className="px-3 py-2.5 bg-slate-100/80 border border-slate-300 rounded-xl text-sm font-bold text-[#0a2e52] text-center">
             Rs. {finalPricePerUnit()}
           </div>
         </div>
@@ -490,7 +507,7 @@ export default function AddMedicineForm({
         <button
           onClick={addMedicine}
           disabled={!currentMedicine.medicineId}
-          className="w-full sm:w-auto bg-slate-900 hover:bg-slate-800 text-white px-6 py-2.5 rounded-xl font-bold text-sm shadow flex items-center justify-center gap-2 transition active:scale-95 disabled:bg-gray-300 disabled:cursor-not-allowed"
+          className="w-full sm:w-auto bg-gradient-to-r from-[#0a4a6e] to-[#009999] hover:from-[#073049] hover:to-[#007f7f] text-white px-6 py-2.5 rounded-xl font-bold text-sm shadow flex items-center justify-center gap-2 transition active:scale-95 disabled:bg-gray-300 disabled:from-gray-300 disabled:to-gray-300 disabled:cursor-not-allowed"
         >
           <Plus size={16} />
           <span>Add Medicine</span>
@@ -499,7 +516,7 @@ export default function AddMedicineForm({
 
       {/* ── Medicine Table After Add (Same columns as previous, clean format) ── */}
       {currentRecord.medicines.length > 0 && (
-        <div className="overflow-x-auto rounded-xl border-2 border-slate-200 border-l-4 border-l-indigo-600 shadow-2xs mt-4">
+        <div className="overflow-x-auto rounded-xl border border-teal-200 shadow-2xs mt-4">
           <table className="w-full text-xs sm:text-sm">
             <thead className="bg-slate-50 border-b border-gray-200 text-slate-600">
               <tr>

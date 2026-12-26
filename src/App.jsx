@@ -1,7 +1,18 @@
 // src/App.jsx
 import React, { useState, useEffect } from 'react';
-import { collection, getDocs, setDoc, doc, deleteDoc } from 'firebase/firestore';
-import { db } from './utils/firebase';
+import { onSnapshot, clinicCollection, isFirebaseConfigured } from './utils/firebase';
+import { trackClinicUsage } from './utils/usageTracker';
+import { DialogProvider } from './context/DialogContext';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { isTabAllowedForClinic, isSubscriptionExpired } from './utils/pricing';
+import { calculateOverallTotals } from './utils/calculations';
+
+import Login from './components/Login';
+import AppShell from './components/AppShell';
+import AdminPanel from './components/AdminPanel';
+import Settings from './components/Settings';
+import LockedModuleView from './components/LockedModuleView';
+import { PinLockGate, FirstTimePinSetupModal, isTabPinLocked } from './components/PinLockGate';
 import Home from './components/Home';
 import Inventory from './components/Inventory';
 import PatientRecords from './components/PatientRecords';
@@ -12,131 +23,212 @@ import InsuranceBills from './components/InsuranceBills';
 import TBPatients from './components/TBPatients';
 import Financials from './components/Financials';
 import Billing from './components/Billing';
-import { calculateOverallTotals } from './utils/calculations';
-import { INITIAL_MEDICINES } from './utils/constants';
+import { MedivoraIcon } from './components/MedivoraLogo';
 
-export default function MedicalRecordsApp() {
+function MedivoraAppInner() {
+  const { isAuthenticated, isAdmin, clinic, clinicId, authLoading } = useAuth();
   const [currentTab, setCurrentTab] = useState('home');
+  const [unlockedTab, setUnlockedTab] = useState(null);
   const [inventory, setInventory] = useState([]);
   const [records, setRecords] = useState([]);
-  const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const inventorySnapshot = await getDocs(collection(db, 'medicines'));
-        const inventoryData = inventorySnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-        setInventory(inventoryData);
-
-        const recordsSnapshot = await getDocs(collection(db, 'patientRecords'));
-        const recordsData = recordsSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-        setRecords(recordsData);
-      } catch (error) {
-        console.error('Error loading data:', error);
-        alert('Failed to load data. Using defaults.');
-        setInventory(INITIAL_MEDICINES);
-      } finally {
-        setLoading(false);
-      }
-    };
-    fetchData();
-  }, []);
-
-  const clearAllData = async () => {
-    if (window.confirm('Are you sure you want to clear all data? This will delete all inventory and patient records.')) {
-      try {
-        const recordsSnapshot = await getDocs(collection(db, 'patientRecords'));
-        await Promise.all(recordsSnapshot.docs.map(doc => deleteDoc(doc.ref)));
-
-        const inventorySnapshot = await getDocs(collection(db, 'medicines'));
-        await Promise.all(inventorySnapshot.docs.map(doc => deleteDoc(doc.ref)));
-
-        await Promise.all(INITIAL_MEDICINES.map(med =>
-          setDoc(doc(db, 'medicines', med.id.toString()), med)
-        ));
-
-        setInventory(INITIAL_MEDICINES);
-        setRecords([]);
-        alert('All data cleared successfully!');
-        setCurrentTab('home');
-      } catch (error) {
-        console.error('Error clearing data:', error);
-        alert('Failed to clear data.');
-      }
+  // Automatically re-lock PIN-protected tab whenever user switches away
+  const handleTabChange = (nextTab) => {
+    if (nextTab !== currentTab) {
+      setUnlockedTab(null);
     }
+    setCurrentTab(nextTab);
   };
 
-  const overallTotals = calculateOverallTotals(records);
+  // Subscribe to this clinic's isolated Firestore collections in real time (non-blocking for instant UI!)
+  useEffect(() => {
+    if (!isAuthenticated || isAdmin || !clinicId || !isFirebaseConfigured) {
+      setInventory([]);
+      setRecords([]);
+      return;
+    }
 
-  if (loading) {
+    const unsubInv = onSnapshot(
+      clinicCollection(clinicId, 'medicines'),
+      (snap) => {
+        setInventory(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+        if (!snap.metadata.fromCache) {
+          trackClinicUsage(clinicId, { reads: Math.max(1, snap.docChanges().length) });
+        }
+      },
+      (err) => console.error('Inventory listener error:', err)
+    );
+
+    const unsubRec = onSnapshot(
+      clinicCollection(clinicId, 'patientRecords'),
+      (snap) => {
+        setRecords(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+        if (!snap.metadata.fromCache) {
+          trackClinicUsage(clinicId, { reads: Math.max(1, snap.docChanges().length) });
+        }
+      },
+      (err) => console.error('Records listener error:', err)
+    );
+
+    return () => {
+      unsubInv();
+      unsubRec();
+    };
+  }, [isAuthenticated, isAdmin, clinicId]);
+
+  if (authLoading) {
     return (
-      <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 flex items-center justify-center">
-        <div className="text-center">
-          <div className="animate-spin rounded-full h-16 w-16 border-b-2 border-indigo-600 mx-auto mb-4"></div>
-          <p className="text-gray-600">Loading Naeem Medicare...</p>
+      <div className="min-h-screen bg-gradient-to-br from-[#eaf6fa] to-[#d9f0f5] flex items-center justify-center p-4">
+        <div className="text-center space-y-3">
+          <div className="w-16 h-16 rounded-2xl bg-white shadow-lg flex items-center justify-center mx-auto animate-pulse">
+            <MedivoraIcon size={40} strokeColor="#009999" />
+          </div>
+          <p className="text-sm font-bold text-[#0a2e52]">Loading Medivora...</p>
         </div>
       </div>
     );
   }
 
+  if (!isAuthenticated) {
+    return <Login />;
+  }
+
+  // Super Admin Portal
+  if (isAdmin) {
+    return (
+      <AppShell currentTab="admin" setCurrentTab={setCurrentTab}>
+        <AdminPanel />
+      </AppShell>
+    );
+  }
+
+  const overallTotals = calculateOverallTotals(records);
+  const expired = isSubscriptionExpired(clinic);
+  const tabAllowed = isTabAllowedForClinic(clinic, currentTab);
+  const needsPinUnlock = isTabPinLocked(clinic, currentTab) && unlockedTab !== currentTab;
+  const showFirstTimePinPrompt = Boolean(clinic?.id && clinic.securityLocks?.pinSetupDone !== true);
+
+  const renderPage = () => {
+    if (expired && currentTab !== 'settings') {
+      return (
+        <LockedModuleView
+          tabKey={currentTab}
+          isExpired
+          onBack={() => handleTabChange('settings')}
+        />
+      );
+    }
+
+    if (!tabAllowed) {
+      return (
+        <LockedModuleView
+          tabKey={currentTab}
+          onBack={() => handleTabChange('settings')}
+        />
+      );
+    }
+
+    if (needsPinUnlock) {
+      return (
+        <PinLockGate
+          clinic={clinic}
+          tabKey={currentTab}
+          onUnlock={() => setUnlockedTab(currentTab)}
+          onCancel={currentTab !== 'home' ? () => handleTabChange('home') : null}
+        />
+      );
+    }
+
+    if (currentTab === 'settings') {
+      return <Settings />;
+    }
+
+    switch (currentTab) {
+      case 'home':
+        return (
+          <Home
+            setCurrentPage={handleTabChange}
+            inventory={inventory}
+            setInventory={setInventory}
+            records={records}
+            setRecords={setRecords}
+            overallTotals={overallTotals}
+          />
+        );
+      case 'inventory':
+        return (
+          <Inventory
+            inventory={inventory}
+            setInventory={setInventory}
+            setCurrentPage={handleTabChange}
+          />
+        );
+      case 'patientRecords':
+        return (
+          <PatientRecords
+            records={records}
+            setRecords={setRecords}
+            inventory={inventory}
+            setInventory={setInventory}
+            setCurrentPage={handleTabChange}
+          />
+        );
+      case 'dailyRecords':
+        return <DailyRecords records={records} setCurrentPage={handleTabChange} />;
+      case 'expense':
+        return <Expense records={records} setCurrentPage={handleTabChange} />;
+      case 'insurance':
+        return <Insurance records={records} setCurrentPage={handleTabChange} />;
+      case 'insuranceBills':
+        return <InsuranceBills setCurrentPage={handleTabChange} />;
+      case 'tbPatients':
+        return <TBPatients setCurrentPage={handleTabChange} />;
+      case 'financials':
+        return (
+          <Financials
+            setCurrentPage={handleTabChange}
+            records={records}
+            inventory={inventory}
+          />
+        );
+      case 'billing':
+        return (
+          <Billing
+            setCurrentPage={handleTabChange}
+            records={records}
+            inventory={inventory}
+          />
+        );
+      default:
+        return (
+          <Home
+            setCurrentPage={handleTabChange}
+            inventory={inventory}
+            setInventory={setInventory}
+            records={records}
+            setRecords={setRecords}
+            overallTotals={overallTotals}
+          />
+        );
+    }
+  };
+
   return (
-    <div className="min-h-screen">
-      {currentTab === 'home' && (
-        <Home
-          setCurrentPage={setCurrentTab}
-          inventory={inventory}
-          setInventory={setInventory}
-          records={records}
-          setRecords={setRecords}
-          overallTotals={overallTotals}
-        />
+    <AppShell currentTab={currentTab} setCurrentTab={handleTabChange}>
+      {renderPage()}
+      {showFirstTimePinPrompt && (
+        <FirstTimePinSetupModal clinicId={clinic.id} clinicName={clinic.clinicName} />
       )}
-      {currentTab === 'inventory' && (
-        <Inventory
-          inventory={inventory}
-          setInventory={setInventory}
-          setCurrentPage={setCurrentTab}
-          clearAllData={clearAllData}
-        />
-      )}
-      {currentTab === 'patientRecords' && (
-        <PatientRecords
-          records={records}
-          setRecords={setRecords}
-          inventory={inventory}
-          setInventory={setInventory}
-          setCurrentPage={setCurrentTab}
-        />
-      )}
-      {currentTab === 'dailyRecords' && (
-        <DailyRecords records={records} setCurrentPage={setCurrentTab} />
-      )}
-      {currentTab === 'expense' && (
-        <Expense records={records} setCurrentPage={setCurrentTab} />
-      )}
-      {currentTab === 'insurance' && (
-        <Insurance records={records} setCurrentPage={setCurrentTab} />
-      )}
-      {currentTab === 'insuranceBills' && (
-        <InsuranceBills setCurrentPage={setCurrentTab} />
-      )}
-      {currentTab === 'tbPatients' && (
-        <TBPatients setCurrentPage={setCurrentTab} />
-      )}
-      {currentTab === 'financials' && (
-        <Financials
-          setCurrentPage={setCurrentTab}
-          records={records}
-          inventory={inventory}
-        />
-      )}
-      {currentTab === 'billing' && (
-        <Billing
-          setCurrentPage={setCurrentTab}
-          records={records}
-          inventory={inventory}
-        />
-      )}
-    </div>
+    </AppShell>
+  );
+}
+
+export default function MedicalRecordsApp() {
+  return (
+    <DialogProvider>
+      <AuthProvider>
+        <MedivoraAppInner />
+      </AuthProvider>
+    </DialogProvider>
   );
 }

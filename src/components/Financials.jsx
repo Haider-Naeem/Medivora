@@ -6,9 +6,11 @@ import {
   Crown, Plus, Calendar, Award, Layers, Edit2, Trash2,
   ChevronLeft, ChevronRight, X
 } from 'lucide-react';
-import { collection, getDocs, doc, getDoc, setDoc, addDoc, deleteDoc, query, orderBy, limit } from 'firebase/firestore';
-import { db } from '../utils/firebase';
+import { getDocs, getDoc, setDoc, addDoc, deleteDoc, query, orderBy, clinicCollection, clinicDoc } from '../utils/firebase';
+import { useAuth } from '../context/AuthContext';
+import { useDialog } from '../context/DialogContext';
 import { calculateRecordTotals } from '../utils/calculations';
+import { formatDateDDMMMYYYY } from '../utils/dateUtils';
 
 // ── StatsCard ─────────────────────────────────────────────────────────────────
 function StatsCard({ title, value, isCurrency = false, icon: Icon, color = 'purple', subtitle }) {
@@ -88,6 +90,8 @@ const isDateInRange = (dateStr, filterType, customStart, customEnd) => {
 
 // ── Main Component ────────────────────────────────────────────────────────────
 export default function Financials({ setCurrentPage, records, inventory }) {
+  const { clinicId } = useAuth();
+  const { showAlert, showConfirm, toast } = useDialog();
   // Filter state
   const [filterType, setFilterType] = useState('all');
   const [customStartDate, setCustomStartDate] = useState('');
@@ -113,14 +117,15 @@ export default function Financials({ setCurrentPage, records, inventory }) {
   const [additionPage, setAdditionPage] = useState(1);
   const ADDITIONS_PER_PAGE = 5;
 
-  // ── Fetch Firestore data ──
+  // ── Fetch Firestore data scoped to clinicId ──
   useEffect(() => {
+    if (!clinicId) return;
     const fetchData = async () => {
       try {
         const [incomesSnap, expensesSnap, investSnap] = await Promise.all([
-          getDocs(query(collection(db, 'otherIncomes'), orderBy('createdAt', 'desc'))),
-          getDocs(query(collection(db, 'expenses'), orderBy('createdAt', 'desc'))),
-          getDoc(doc(db, 'medicineInvestment', 'config')),
+          getDocs(query(clinicCollection(clinicId, 'otherIncomes'), orderBy('createdAt', 'desc'))),
+          getDocs(query(clinicCollection(clinicId, 'expenses'), orderBy('createdAt', 'desc'))),
+          getDoc(clinicDoc(clinicId, 'medicineInvestment', 'config')),
         ]);
 
         setOtherIncomes(incomesSnap.docs.map((d) => ({ id: d.id, ...d.data() })));
@@ -136,7 +141,7 @@ export default function Financials({ setCurrentPage, records, inventory }) {
       }
     };
     fetchData();
-  }, []);
+  }, [clinicId]);
 
   // ── Filtered Medical Totals ──
   const filteredMedicalTotals = useMemo(() => {
@@ -242,11 +247,10 @@ export default function Financials({ setCurrentPage, records, inventory }) {
   // ── Investment Handlers ──
   const saveInvestment = async () => {
     const amount = parseFloat(investAmount);
-    if (!amount || amount <= 0) return alert('Enter a valid amount');
+    if (!amount || amount <= 0) return showAlert({ title: 'Invalid Amount', message: 'Enter a valid amount.', type: 'warning' });
 
     try {
       if (isInitialSetup || !investment) {
-        // Initial setup
         const investData = {
           totalInvested: amount,
           additions: [
@@ -257,11 +261,10 @@ export default function Financials({ setCurrentPage, records, inventory }) {
             },
           ],
         };
-        await setDoc(doc(db, 'medicineInvestment', 'config'), investData);
+        await setDoc(clinicDoc(clinicId, 'medicineInvestment', 'config'), investData);
         setInvestment(investData);
-        alert('Medicine investment setup successfully!');
+        toast('Medicine investment setup successfully!', 'success');
       } else {
-        // Add more from cash in hand → also records as expense
         const description = investDescription || 'Added to medicine stock';
 
         const expenseData = {
@@ -269,7 +272,7 @@ export default function Financials({ setCurrentPage, records, inventory }) {
           amount: amount.toFixed(2),
           createdAt: new Date().toISOString(),
         };
-        const expRef = await addDoc(collection(db, 'expenses'), expenseData);
+        const expRef = await addDoc(clinicCollection(clinicId, 'expenses'), expenseData);
         setExpenses((prev) => [{ id: expRef.id, ...expenseData }, ...prev]);
 
         const newAdditions = [
@@ -279,9 +282,9 @@ export default function Financials({ setCurrentPage, records, inventory }) {
         const newTotal = (investment.totalInvested || 0) + amount;
         const updatedInvestment = { totalInvested: newTotal, additions: newAdditions };
 
-        await setDoc(doc(db, 'medicineInvestment', 'config'), updatedInvestment);
+        await setDoc(clinicDoc(clinicId, 'medicineInvestment', 'config'), updatedInvestment);
         setInvestment(updatedInvestment);
-        alert(`₨${amount.toLocaleString()} added to medicine investment & recorded as expense!`);
+        toast(`₨${amount.toLocaleString()} added to investment & recorded as expense!`, 'success');
       }
 
       setShowInvestForm(false);
@@ -290,20 +293,26 @@ export default function Financials({ setCurrentPage, records, inventory }) {
       setIsInitialSetup(false);
     } catch (error) {
       console.error(error);
-      alert('Failed: ' + error.message);
+      showAlert({ title: 'Error', message: 'Failed: ' + error.message, type: 'error' });
     }
   };
 
   // ── Reset / Delete Entire Investment Tracker ──
   const resetEntireInvestment = async () => {
-    if (!window.confirm('Delete all medicine investment records and reset the tracker?')) return;
+    const ok = await showConfirm({
+      title: 'Reset Investment Tracker?',
+      message: 'Delete all medicine investment records and reset the tracker?',
+      confirmText: 'Reset',
+      danger: true,
+    });
+    if (!ok) return;
     try {
-      await deleteDoc(doc(db, 'medicineInvestment', 'config'));
+      await deleteDoc(clinicDoc(clinicId, 'medicineInvestment', 'config'));
       setInvestment(null);
-      alert('Medicine investment tracker reset.');
+      toast('Medicine investment tracker reset.', 'info');
     } catch (e) {
       console.error(e);
-      alert('Failed to reset investment.');
+      showAlert({ title: 'Error', message: 'Failed to reset investment.', type: 'error' });
     }
   };
 
@@ -320,7 +329,7 @@ export default function Financials({ setCurrentPage, records, inventory }) {
   // ── Save Edited Addition ──
   const saveEditedAddition = async () => {
     const amt = parseFloat(editAdditionAmount);
-    if (!amt || amt <= 0) return alert('Enter a valid amount');
+    if (!amt || amt <= 0) return showAlert({ title: 'Invalid Amount', message: 'Enter a valid amount.', type: 'warning' });
     try {
       const updatedAdditions = [...investment.additions];
       updatedAdditions[editingAdditionIndex] = {
@@ -334,25 +343,31 @@ export default function Financials({ setCurrentPage, records, inventory }) {
         totalInvested: newTotal,
         additions: updatedAdditions,
       };
-      await setDoc(doc(db, 'medicineInvestment', 'config'), updatedConfig);
+      await setDoc(clinicDoc(clinicId, 'medicineInvestment', 'config'), updatedConfig);
       setInvestment(updatedConfig);
       setShowEditAdditionModal(false);
-      alert('Investment entry updated successfully!');
+      toast('Investment entry updated!', 'success');
     } catch (e) {
       console.error(e);
-      alert('Failed to update investment entry.');
+      showAlert({ title: 'Error', message: 'Failed to update investment entry.', type: 'error' });
     }
   };
 
   // ── Delete an Addition ──
   const deleteAddition = async (index) => {
-    if (!window.confirm('Delete this investment entry?')) return;
+    const ok = await showConfirm({
+      title: 'Delete Entry?',
+      message: 'Delete this investment entry?',
+      confirmText: 'Delete',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       const updatedAdditions = investment.additions.filter((_, i) => i !== index);
       if (updatedAdditions.length === 0) {
-        await deleteDoc(doc(db, 'medicineInvestment', 'config'));
+        await deleteDoc(clinicDoc(clinicId, 'medicineInvestment', 'config'));
         setInvestment(null);
-        alert('All investment entries deleted.');
+        toast('All investment entries deleted.', 'info');
         return;
       }
       const newTotal = updatedAdditions.reduce((sum, a) => sum + parseFloat(a.amount || 0), 0);
@@ -361,12 +376,12 @@ export default function Financials({ setCurrentPage, records, inventory }) {
         totalInvested: newTotal,
         additions: updatedAdditions,
       };
-      await setDoc(doc(db, 'medicineInvestment', 'config'), updatedConfig);
+      await setDoc(clinicDoc(clinicId, 'medicineInvestment', 'config'), updatedConfig);
       setInvestment(updatedConfig);
-      alert('Investment entry deleted.');
+      toast('Investment entry deleted.', 'info');
     } catch (e) {
       console.error(e);
-      alert('Failed to delete addition.');
+      showAlert({ title: 'Error', message: 'Failed to delete entry.', type: 'error' });
     }
   };
 
@@ -374,9 +389,9 @@ export default function Financials({ setCurrentPage, records, inventory }) {
   const FilterBtn = ({ type, label }) => (
     <button
       onClick={() => setFilterType(type)}
-      className={`px-3 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-semibold transition-all ${filterType === type
-        ? 'bg-indigo-600 text-white shadow-md'
-        : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+      className={`px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-xs sm:text-sm font-bold transition-all ${filterType === type
+        ? 'bg-[#009999] text-white shadow-sm'
+        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
         }`}
     >
       {label}
@@ -386,10 +401,10 @@ export default function Financials({ setCurrentPage, records, inventory }) {
   // ── Loading ──
   if (loading) {
     return (
-      <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 flex items-center justify-center p-4">
+      <div className="p-12 flex items-center justify-center">
         <div className="text-center">
-          <div className="animate-spin rounded-full h-16 w-16 border-b-2 border-indigo-600 mx-auto mb-4" />
-          <p className="text-gray-600">Loading Financial Data...</p>
+          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-[#009999] mx-auto mb-4" />
+          <p className="text-slate-600 text-sm font-semibold">Loading Financial Data...</p>
         </div>
       </div>
     );
@@ -397,37 +412,30 @@ export default function Financials({ setCurrentPage, records, inventory }) {
 
   // ── Render ──
   return (
-    <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 p-3 sm:p-6">
-      <div className="w-full bg-white rounded-lg shadow-lg p-4 sm:p-6">
-        {/* Header */}
-        <div className="flex flex-col sm:flex-row justify-between items-center mb-6 gap-4">
-          <h1 className="text-2xl sm:text-4xl font-bold bg-gradient-to-r from-indigo-600 to-pink-600 bg-clip-text text-transparent">
-            Financials Dashboard
-          </h1>
-          <button
-            onClick={() => setCurrentPage('home')}
-            className="bg-gray-600 text-white px-4 py-2 rounded-md hover:bg-gray-700 flex items-center gap-2 text-sm transition-all active:scale-95"
-          >
-            <ArrowLeft size={18} /> Back to Home
-          </button>
+    <div className="p-3 sm:p-5 lg:p-6">
+      <div className="w-full bg-white rounded-2xl shadow-sm border border-teal-100 p-4 sm:p-6">
+        {/* Header with Filter Tabs Inline */}
+        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-6 gap-4">
+          <div className="flex items-center gap-3">
+            <div className="p-2.5 rounded-xl bg-gradient-to-br from-[#0a4a6e] to-[#009999] text-white shadow-sm">
+              <BarChart3 size={24} />
+            </div>
+            <h1 className="text-xl sm:text-2xl font-extrabold text-[#0a2e52]">
+              Sales & Financials Report
+            </h1>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <FilterBtn type="today" label="Today" />
+            <FilterBtn type="week" label="Last 7 Days" />
+            <FilterBtn type="month" label="Last 30 Days" />
+            <FilterBtn type="all" label="All Time" />
+            <FilterBtn type="custom" label="Custom" />
+          </div>
         </div>
 
-        {/* ── Time Filter ── */}
-        <div className="mb-6">
-          <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 mb-3">
-            <div className="flex items-center gap-2">
-              <Filter size={18} className="text-gray-600" />
-              <span className="text-sm font-semibold text-gray-700">Filter by:</span>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <FilterBtn type="today" label="Today" />
-              <FilterBtn type="week" label="Last 7 Days" />
-              <FilterBtn type="month" label="Last 30 Days" />
-              <FilterBtn type="all" label="All Time" />
-              <FilterBtn type="custom" label="Custom" />
-            </div>
-          </div>
-          {filterType === 'custom' && (
+        {/* ── Custom Date Range (only when Custom selected) ── */}
+        {filterType === 'custom' && (
+          <div className="mb-6">
             <div className="flex flex-wrap gap-3 items-center bg-gray-50 rounded-lg px-4 py-3">
               <Calendar size={16} className="text-gray-500" />
               <input
@@ -441,23 +449,11 @@ export default function Financials({ setCurrentPage, records, inventory }) {
                 type="date"
                 value={customEndDate}
                 onChange={(e) => setCustomEndDate(e.target.value)}
-                className="px-3 py-1.5 border rounded-md text-sm focus:ring-2 focus:ring-indigo-500"
+                className="px-3 py-1.5 border rounded-md text-sm focus:ring-2 focus:ring-[#009999]"
               />
             </div>
-          )}
-          <div className="text-xs text-gray-500 bg-gray-50 rounded-lg px-3 py-2 mt-2">
-            Showing:{' '}
-            {filterType === 'today'
-              ? "Today's data"
-              : filterType === 'week'
-                ? 'Last 7 days'
-                : filterType === 'month'
-                  ? 'Last 30 days'
-                  : filterType === 'custom'
-                    ? 'Custom range'
-                    : 'All time data'}
           </div>
-        </div>
+        )}
 
         {/* ── Financial Overview Cards ── */}
         <div className="mb-8">
@@ -626,12 +622,8 @@ export default function Financials({ setCurrentPage, records, inventory }) {
                             const realIdx = (additionPage - 1) * ADDITIONS_PER_PAGE + sliceIdx;
                             return (
                               <tr key={realIdx} className="border-t hover:bg-gray-50">
-                                <td className="px-4 py-2 text-xs text-gray-600">
-                                  {new Date(add.date).toLocaleDateString('en-GB', {
-                                    day: 'numeric',
-                                    month: 'short',
-                                    year: 'numeric',
-                                  })}
+                                <td dir="ltr" className="px-4 py-2 text-xs text-gray-600">
+                                  {formatDateDDMMMYYYY(add.date)}
                                 </td>
                                 <td className="px-4 py-2 text-xs font-medium text-gray-800">
                                   {add.description}

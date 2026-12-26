@@ -7,12 +7,13 @@ import {
 import { normalizeExpiryDate } from '../utils/batchUtils';
 
 const GEMINI_KEY_STORAGE = 'naeem_medicare_gemini_api_key';
+const WORKING_MODEL_STORAGE = 'medivora_working_gemini_model';
 
 const MODEL_CANDIDATES = [
   'gemini-3.5-flash-lite',
+  'gemini-2.5-flash-lite',
   'gemini-3.5-flash',
   'gemini-3-flash-preview',
-  'gemini-2.5-flash-lite',
   'gemini-2.0-flash',
 ];
 
@@ -38,32 +39,45 @@ function playSuccessBeep() {
   }
 }
 
-// Call Gemini Vision with automatic 404 model fallback
-async function callGeminiVision(apiKey, promptText, imageDataUrl) {
+// Call Gemini Vision with cached fastest working model + AbortSignal + compact generationConfig
+async function callGeminiVision(apiKey, promptText, imageDataUrl, signal) {
   const base64 = imageDataUrl.split(',')[1];
   const parts = [
     { text: promptText },
     { inline_data: { mime_type: 'image/jpeg', data: base64 } },
   ];
 
+  // Try last known working model first to avoid 404 retry latency
+  const cachedModel = localStorage.getItem(WORKING_MODEL_STORAGE);
+  const candidates = cachedModel
+    ? [cachedModel, ...MODEL_CANDIDATES.filter((m) => m !== cachedModel)]
+    : MODEL_CANDIDATES;
+
   let res = null;
   let lastErrText = '';
-  for (const modelName of MODEL_CANDIDATES) {
+  for (const modelName of candidates) {
     res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal,
         body: JSON.stringify({
           contents: [{ parts }],
           generationConfig: {
-            temperature: 0.1,
+            temperature: 0,
+            maxOutputTokens: 220,
             responseMimeType: 'application/json',
           },
         }),
       }
     );
-    if (res.ok) break;
+    if (res.ok) {
+      if (modelName !== cachedModel) {
+        localStorage.setItem(WORKING_MODEL_STORAGE, modelName);
+      }
+      break;
+    }
     lastErrText = await res.text();
     if (res.status !== 404) {
       throw new Error(`Gemini error (${res.status}): ${lastErrText.slice(0, 160)}`);
@@ -80,36 +94,13 @@ async function callGeminiVision(apiKey, promptText, imageDataUrl) {
   return JSON.parse(cleaned);
 }
 
-const FRONT_PROMPT = `You are a real-time pharmacy medicine box scanner (Pakistan & international medicines).
-Look at this live camera frame. Check if the FRONT of a medicine box, bottle, or strip is clearly visible with a readable medicine brand name.
-Also check if Batch/Lot number, Expiry Date, Mfg Date, or MRP/Retail Price are printed on this same side — extract them too if visible!
-If NOT clearly visible or too blurry, return: {"found": false}
-If clearly visible, return ONLY valid JSON:
-{
-  "found": true,
-  "name": "Brand name only (e.g. Azomax, Panadol, Augmentin, Motilium)",
-  "strength": "Strength only (e.g. 200mg, 500mg, 625mg, 120ml)",
-  "salt": "Generic / active salt composition (e.g. Azithromycin, Paracetamol)",
-  "type": "One of: Tablet, Capsule, Syrup, Injection, Drops, Cream, Ointment",
-  "unitsPerPack": 1,
-  "batchNumber": "Batch or Lot number if visible on this side, else empty string",
-  "expiryDate": "YYYY-MM format (e.g. 2027-08) if visible on this side, else empty string",
-  "mfgDate": "YYYY-MM format if visible, else empty string",
-  "packRetailRate": 0
-}`;
+const FRONT_PROMPT = `Medicine box front scanner. If no clear medicine name, return {"found":false}.
+Otherwise return JSON ONLY:
+{"found":true,"name":"brand only","strength":"e.g. 500mg","salt":"generic/salt","type":"Tablet|Capsule|Syrup|Injection|Drops|Cream|Ointment","unitsPerPack":1,"batchNumber":"if visible else empty","expiryDate":"YYYY-MM if visible else empty","mfgDate":"YYYY-MM if visible else empty","packRetailRate":0}`;
 
-const BACK_PROMPT = `You are a real-time pharmacy medicine box scanner.
-Look at this live camera frame of the BACK or BOTTOM/FLAP of a medicine box, bottle, or strip.
-Check if the Expiry Date, Batch/Lot number, or MRP/Retail Price is clearly readable (including dot-matrix or embossed print).
-If NOT clearly readable yet, return: {"found": false}
-If clearly readable, return ONLY valid JSON:
-{
-  "found": true,
-  "batchNumber": "Batch or Lot number (or empty string if not shown)",
-  "expiryDate": "YYYY-MM format (e.g. 2027-08). Convert AUG 27 or 08/2027 to 2027-08",
-  "mfgDate": "YYYY-MM format or empty string",
-  "packRetailRate": 0
-}`;
+const BACK_PROMPT = `Medicine back/bottom scanner. Read batch, expiry (dot-matrix/embossed), MRP. If none readable, return {"found":false}.
+Otherwise return JSON ONLY:
+{"found":true,"batchNumber":"","expiryDate":"YYYY-MM","mfgDate":"YYYY-MM or empty","packRetailRate":0}`;
 
 export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedData }) {
   const envGeminiKey = (import.meta.env.VITE_GEMINI_API_KEY || '').trim();
@@ -139,6 +130,7 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
   const videoRef = useRef(null);
   const streamRef = useRef(null);
   const timerRef = useRef(null);
+  const abortRef = useRef(null);
   const inFlightRef = useRef(false);
   const stepRef = useRef('front');
   const pausedRef = useRef(false);
@@ -166,6 +158,10 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
       clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
     inFlightRef.current = false;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
@@ -189,8 +185,8 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
     const cropX = Math.round((vw - cropW) / 2);
     const cropY = Math.round((vh - cropH) / 2);
 
-    // Resize to max 1280px for fast real-time upload while keeping tiny text sharp
-    const maxDim = 1280;
+    // Optimized 768px + 0.62 JPEG (~30-45KB) for 5x faster upload on slow internet while keeping text readable
+    const maxDim = 768;
     let outW = cropW;
     let outH = cropH;
     if (Math.max(outW, outH) > maxDim) {
@@ -204,7 +200,7 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
     canvas.height = outH;
     const ctx = canvas.getContext('2d');
     ctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, outW, outH);
-    return canvas.toDataURL('image/jpeg', 0.86);
+    return canvas.toDataURL('image/jpeg', 0.62);
   }, []);
 
   const finishAndClose = useCallback(
@@ -228,9 +224,9 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
     [stopCamera, onApplyScannedData, onClose]
   );
 
-  // Real-time auto-scan loop
+  // Real-time auto-scan loop (optimized 900ms cadence + abortable fast uploads)
   const scheduleNextScan = useCallback(
-    (delayMs = 1800) => {
+    (delayMs = 900) => {
       if (timerRef.current) clearTimeout(timerRef.current);
       timerRef.current = setTimeout(async () => {
         if (!isOpenRef.current || pausedRef.current || inFlightRef.current) return;
@@ -240,7 +236,7 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
 
         const frame = grabFrame();
         if (!frame) {
-          scheduleNextScan(600);
+          scheduleNextScan(450);
           return;
         }
 
@@ -248,9 +244,14 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
         setIsAnalyzing(true);
         setErrorMsg('');
 
+        const controller = new AbortController();
+        abortRef.current = controller;
+        const reqTimeout = setTimeout(() => controller.abort(), 14000);
+
         try {
           if (currentStep === 'front') {
-            const res = await callGeminiVision(geminiKey.trim(), FRONT_PROMPT, frame);
+            const res = await callGeminiVision(geminiKey.trim(), FRONT_PROMPT, frame, controller.signal);
+            clearTimeout(reqTimeout);
             if (!isOpenRef.current) return;
 
             if (res?.found && (res.name || '').trim().length >= 2) {
@@ -290,7 +291,7 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
                 timerRef.current = setTimeout(() => {
                   if (!isOpenRef.current) return;
                   finishAndClose(parsedFront, autoBack);
-                }, 950);
+                }, 750);
                 return;
               }
 
@@ -302,12 +303,13 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
                 if (!isOpenRef.current) return;
                 setStep('back');
                 stepRef.current = 'back';
-                scheduleNextScan(1200);
-              }, 1600);
+                scheduleNextScan(900);
+              }, 1300);
               return;
             }
           } else if (currentStep === 'back') {
-            const res = await callGeminiVision(geminiKey.trim(), BACK_PROMPT, frame);
+            const res = await callGeminiVision(geminiKey.trim(), BACK_PROMPT, frame, controller.signal);
+            clearTimeout(reqTimeout);
             if (!isOpenRef.current) return;
 
             const normExp = normalizeExpiryDate(res?.expiryDate || '');
@@ -332,11 +334,18 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
               timerRef.current = setTimeout(() => {
                 if (!isOpenRef.current) return;
                 finishAndClose(frontDataRef.current, parsedBack);
-              }, 950);
+              }, 750);
               return;
             }
           }
         } catch (err) {
+          clearTimeout(reqTimeout);
+          if (err?.name === 'AbortError') {
+            inFlightRef.current = false;
+            setIsAnalyzing(false);
+            if (isOpenRef.current && !pausedRef.current) scheduleNextScan(900);
+            return;
+          }
           console.error('Real-time scan error:', err);
           setErrorMsg(err.message || 'Scan error occurred.');
           setPaused(true);
@@ -348,7 +357,7 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
 
         inFlightRef.current = false;
         setIsAnalyzing(false);
-        scheduleNextScan(1800);
+        scheduleNextScan(900);
       }, delayMs);
     },
     [geminiKey, grabFrame, finishAndClose]
@@ -368,8 +377,8 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: mode },
-            width: { ideal: 1920, min: 1280 },
-            height: { ideal: 1080, min: 720 },
+            width: { ideal: 1280, min: 640 },
+            height: { ideal: 720, min: 480 },
           },
           audio: false,
         });
@@ -459,14 +468,14 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
     <div className="fixed inset-0 bg-black/75 backdrop-blur-xs flex items-center justify-center z-50 p-3 sm:p-4">
       <div className="bg-slate-950 text-white rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[92vh] border border-white/10">
         {/* Top Bar */}
-        <div className="bg-gradient-to-r from-purple-700 via-indigo-700 to-purple-800 px-4 py-3 flex items-center justify-between shrink-0">
+        <div className="bg-gradient-to-r from-[#0a4a6e] via-[#066d80] to-[#009999] px-4 py-3 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2.5">
             <div className="p-1.5 bg-white/15 rounded-xl">
               <Sparkles size={18} />
             </div>
             <div>
-              <h2 className="font-bold text-base leading-tight">AI Auto Medicine Scanner</h2>
-              <p className="text-[11px] text-purple-200">
+              <h2 className="font-bold text-base leading-tight">Medivora AI Auto Scanner</h2>
+              <p className="text-[11px] text-teal-100">
                 Real-time auto-capture • No click needed
               </p>
             </div>
@@ -537,7 +546,7 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
             <div
               className={`px-3 py-2 rounded-xl flex items-center justify-between border ${
                 step === 'front'
-                  ? 'border-purple-400 bg-purple-500/20 text-white'
+                  ? 'border-teal-400 bg-teal-500/20 text-white'
                   : 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
               }`}
             >
@@ -550,7 +559,7 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
               {frontData ? (
                 <CheckCircle2 size={20} className="text-emerald-400 shrink-0" />
               ) : (
-                <Loader2 size={16} className="animate-spin text-purple-300 shrink-0" />
+                <Loader2 size={16} className="animate-spin text-teal-300 shrink-0" />
               )}
             </div>
 
@@ -559,7 +568,7 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
                 step === 'done'
                   ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
                   : step === 'back'
-                  ? 'border-purple-400 bg-purple-500/20 text-white'
+                  ? 'border-teal-400 bg-teal-500/20 text-white'
                   : 'border-white/10 bg-white/5 text-slate-400'
               }`}
             >
@@ -574,7 +583,7 @@ export default function MedicineScannerModal({ isOpen, onClose, onApplyScannedDa
               {step === 'done' ? (
                 <CheckCircle2 size={20} className="text-emerald-400 shrink-0" />
               ) : step === 'back' ? (
-                <Loader2 size={16} className="animate-spin text-purple-300 shrink-0" />
+                <Loader2 size={16} className="animate-spin text-teal-300 shrink-0" />
               ) : (
                 <span className="text-[10px] font-semibold opacity-60">Next</span>
               )}

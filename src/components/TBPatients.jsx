@@ -8,9 +8,10 @@ import {
   Stethoscope, AlertCircle, Eye
 } from 'lucide-react';
 import {
-  collection, addDoc, getDocs, updateDoc, deleteDoc, doc, setDoc
-} from 'firebase/firestore';
-import { db } from '../utils/firebase';
+  addDoc, getDocs, updateDoc, deleteDoc, setDoc, clinicCollection, clinicDoc
+} from '../utils/firebase';
+import { useAuth } from '../context/AuthContext';
+import { useDialog } from '../context/DialogContext';
 
 const TB_RESULT_OPTIONS = ['Positive', 'Negative', 'Pending', 'Under Investigation'];
 const HIV_STATUS_OPTIONS = ['Positive', 'Negative', 'Unknown', 'Not Tested'];
@@ -171,18 +172,19 @@ function AppointmentBadge({ days }) {
 // ─── Visit Modal ─────────────────────────────────────────────────────────────
 
 function VisitModal({ patient, onClose, onSave }) {
+  const { clinicId } = useAuth();
+  const { showAlert, toast } = useDialog();
   const [form, setForm] = useState({ ...emptyVisit, visitDate: new Date().toISOString().split('T')[0] });
   const [saving, setSaving] = useState(false);
 
   const handleChange = (field) => (e) => setForm(prev => ({ ...prev, [field]: e.target.value }));
 
   const handleSave = async () => {
-    if (!form.visitDate) return alert('Visit date is required.');
+    if (!form.visitDate) return showAlert({ title: 'Required', message: 'Visit date is required.', type: 'warning' });
     setSaving(true);
     try {
       const visits = [...(patient.visits || []), { ...form, createdAt: new Date().toISOString() }];
-      const ref = doc(db, 'tbPatients', patient.id);
-      // Update medicine/appointment fields from latest visit
+      const ref = clinicDoc(clinicId, 'tbPatients', patient.id);
       const update = {
         visits,
         nextAppointmentDate: form.nextAppointmentDate || patient.nextAppointmentDate,
@@ -193,9 +195,10 @@ function VisitModal({ patient, onClose, onSave }) {
       };
       await updateDoc(ref, update);
       onSave({ ...patient, ...update });
+      toast('Follow-up visit recorded!', 'success');
       onClose();
     } catch (err) {
-      alert('Failed to save visit: ' + err.message);
+      showAlert({ title: 'Save Failed', message: 'Failed to save visit: ' + err.message, type: 'error' });
     } finally {
       setSaving(false);
     }
@@ -293,6 +296,8 @@ function VisitHistory({ visits }) {
 // ─── Main Component ───────────────────────────────────────────────────────────
 
 export default function TBPatients({ setCurrentPage }) {
+  const { clinicId, clinic } = useAuth();
+  const { showAlert, toast } = useDialog();
   const [patients, setPatients] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
@@ -306,9 +311,10 @@ export default function TBPatients({ setCurrentPage }) {
   const [activeTab, setActiveTab] = useState('patients'); // 'patients' | 'appointments'
 
   useEffect(() => {
+    if (!clinicId) return;
     const fetchPatients = async () => {
       try {
-        const snap = await getDocs(collection(db, 'tbPatients'));
+        const snap = await getDocs(clinicCollection(clinicId, 'tbPatients'));
         const data = snap.docs.map(d => ({ id: d.id, ...d.data() }));
         data.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
         setPatients(data);
@@ -319,7 +325,7 @@ export default function TBPatients({ setCurrentPage }) {
       }
     };
     fetchPatients();
-  }, []);
+  }, [clinicId]);
 
   const handleChange = (field) => (e) => setForm(prev => ({ ...prev, [field]: e.target.value }));
   const handleToggle = (field) => (val) => setForm(prev => ({ ...prev, [field]: val }));
@@ -345,25 +351,27 @@ export default function TBPatients({ setCurrentPage }) {
   };
 
   const handleSave = async () => {
-    if (!form.ptName.trim()) return alert('Patient name is required.');
-    if (!form.tbResult) return alert('TB Result is required.');
+    if (!form.ptName.trim()) return showAlert({ title: 'Required', message: 'Patient name is required.', type: 'warning' });
+    if (!form.tbResult) return showAlert({ title: 'Required', message: 'TB Result is required.', type: 'warning' });
 
     setSaving(true);
     try {
       if (editId) {
-        const ref = doc(db, 'tbPatients', editId);
+        const ref = clinicDoc(clinicId, 'tbPatients', editId);
         const { id, ...rest } = form;
         await updateDoc(ref, { ...rest, updatedAt: new Date().toISOString() });
         setPatients(prev => prev.map(p => p.id === editId ? { ...p, ...form, updatedAt: new Date().toISOString() } : p));
+        toast('TB patient updated!', 'success');
       } else {
         const newPatient = { ...form, createdAt: new Date().toISOString() };
-        const docRef = await addDoc(collection(db, 'tbPatients'), newPatient);
-        await setDoc(doc(db, 'tbPatients', docRef.id), { id: docRef.id }, { merge: true });
+        const docRef = await addDoc(clinicCollection(clinicId, 'tbPatients'), newPatient);
+        await setDoc(clinicDoc(clinicId, 'tbPatients', docRef.id), { id: docRef.id }, { merge: true });
         setPatients(prev => [{ ...newPatient, id: docRef.id }, ...prev]);
+        toast('TB patient added!', 'success');
       }
       closeForm();
     } catch (err) {
-      alert('Failed to save: ' + err.message);
+      showAlert({ title: 'Save Failed', message: 'Failed to save: ' + err.message, type: 'error' });
     } finally {
       setSaving(false);
     }
@@ -371,11 +379,12 @@ export default function TBPatients({ setCurrentPage }) {
 
   const handleDelete = async (id) => {
     try {
-      await deleteDoc(doc(db, 'tbPatients', id));
+      await deleteDoc(clinicDoc(clinicId, 'tbPatients', id));
       setPatients(prev => prev.filter(p => p.id !== id));
       setDeleteConfirm(null);
+      toast('TB patient removed.', 'info');
     } catch (err) {
-      alert('Failed to delete: ' + err.message);
+      showAlert({ title: 'Delete Failed', message: 'Failed to delete: ' + err.message, type: 'error' });
     }
   };
 
@@ -413,24 +422,20 @@ export default function TBPatients({ setCurrentPage }) {
   const todayAppointments = upcomingAppointments.filter(p => p.days !== null && p.days <= 0).length;
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-teal-50 via-cyan-50 to-blue-50 p-3 sm:p-6">
+    <div className="p-3 sm:p-5 lg:p-6">
       <div className="w-full">
 
         {/* Header */}
-        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-6">
+        <div className="bg-white rounded-2xl shadow-sm border border-teal-100 p-5 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-6">
           <div>
-            <button
-              onClick={() => setCurrentPage('home')}
-              className="flex items-center gap-1 text-teal-600 hover:text-teal-800 text-sm font-medium mb-1 transition-colors"
-            >
-              <ChevronLeft size={16} /> Back to Home
-            </button>
-            <h1 className="text-2xl sm:text-3xl font-bold text-teal-800">🫁 TB Patient Registry</h1>
-            <p className="text-sm text-teal-600 mt-0.5">Naeem Medicare — Tuberculosis Management</p>
+            <h1 className="text-xl sm:text-2xl font-extrabold text-[#0a2e52]">TB Patient Registry</h1>
+            <p className="text-xs text-[#008b8b] font-semibold mt-0.5">
+              {clinic?.clinicName || 'Medivora'} — Tuberculosis Management
+            </p>
           </div>
           <button
             onClick={openAdd}
-            className="bg-teal-600 hover:bg-teal-700 text-white px-5 py-2.5 rounded-xl font-semibold flex items-center gap-2 shadow-md hover:shadow-lg transition-all"
+            className="bg-gradient-to-r from-[#0a4a6e] to-[#009999] hover:from-[#073049] hover:to-[#007f7f] text-white px-5 py-2.5 rounded-xl font-bold text-sm flex items-center gap-2 shadow-sm transition-all"
           >
             <Plus size={18} /> Add Patient
           </button>

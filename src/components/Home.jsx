@@ -8,10 +8,14 @@ import {
 } from 'lucide-react';
 import AddMedicineForm from './AddMedicineForm';
 import { exportToCSV as exportRecordsToCSV, calculateRecordTotals } from '../utils/calculations';
-import { addDoc, collection, doc, setDoc, getDoc } from 'firebase/firestore';
-import { db } from '../utils/firebase';
+import { addDoc, setDoc, getDoc, clinicCollection, clinicDoc } from '../utils/firebase';
+import { useAuth } from '../context/AuthContext';
+import { useDialog } from '../context/DialogContext';
 import ReceiptModal, { cleanMedicineNameOnly } from './ReceiptModal';
+import DateInput from './DateInput';
 import { deductBatchesFEFO } from '../utils/batchUtils';
+import { formatDateDDMMMYYYY } from '../utils/dateUtils';
+import { trackClinicUsage } from '../utils/usageTracker';
 
 const getCurrentDate = () =>
   new Date().toLocaleDateString('en-CA', {
@@ -138,6 +142,8 @@ export default function Home({
   setRecords,
   overallTotals,
 }) {
+  const { clinicId, clinic, activeDoctor } = useAuth();
+  const { showAlert, toast } = useDialog();
   const [currentRecord, setCurrentRecord] = useState({
     patientName: '',
     age: '',
@@ -226,20 +232,7 @@ export default function Home({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Global wheel listener on desktop: scrolling anywhere on the screen scrolls the left clinical column
-  useEffect(() => {
-    const handleGlobalWheel = (e) => {
-      if (window.innerWidth >= 1024 && leftColRef.current) {
-        // If cursor is already inside the left column, let native browser scroll handle it
-        if (!leftColRef.current.contains(e.target)) {
-          leftColRef.current.scrollTop += e.deltaY;
-        }
-      }
-    };
-
-    window.addEventListener('wheel', handleGlobalWheel, { passive: true });
-    return () => window.removeEventListener('wheel', handleGlobalWheel);
-  }, []);
+  // Natural page scroll inside AppShell with sticky OPD Billing on desktop
 
   const resetForm = () => {
     setCurrentRecord({
@@ -276,37 +269,54 @@ export default function Home({
     setCurrentRecord((prev) => ({ ...prev, doctorFees: fees.toFixed(2) }));
   }, [currentRecord.totalCashCollected, medicineTotalAmount]);
 
-  // Save Record (Strict backend logic preserved)
+  // Save Record (Multi-tenant clinic scoped + Custom Dialogs)
   const saveRecord = async (andPrint = false) => {
     try {
-      if (!currentRecord.patientName.trim()) return alert('Patient name is required.');
-      if (!currentRecord.diagnosis.trim()) return alert('Diagnosis is required.');
-      if (!currentRecord.date) return alert('Select a valid date.');
+      if (!currentRecord.patientName.trim()) {
+        return showAlert({ title: 'Required', message: 'Patient name is required.', type: 'warning' });
+      }
+      if (!currentRecord.diagnosis.trim()) {
+        return showAlert({ title: 'Required', message: 'Diagnosis is required.', type: 'warning' });
+      }
+      if (!currentRecord.date) {
+        return showAlert({ title: 'Required', message: 'Please select a valid date.', type: 'warning' });
+      }
 
       const doctorFees = parseFloat(currentRecord.doctorFees || 0);
       const cashCollected = parseFloat(currentRecord.totalCashCollected || 0);
 
-      if (isNaN(doctorFees)) return alert('Enter a valid doctor fee.');
-      if (isNaN(cashCollected)) return alert('Enter valid cash collected amount.');
-      if (currentRecord.medicines.length === 0 && doctorFees === 0)
-        return alert('Add at least one medicine or non-zero doctor fees.');
+      if (isNaN(doctorFees)) {
+        return showAlert({ title: 'Invalid Fee', message: 'Enter a valid doctor fee.', type: 'warning' });
+      }
+      if (isNaN(cashCollected)) {
+        return showAlert({ title: 'Invalid Cash', message: 'Enter a valid cash collected amount.', type: 'warning' });
+      }
+      if (currentRecord.medicines.length === 0 && doctorFees === 0) {
+        return showAlert({ title: 'Empty Record', message: 'Add at least one medicine or non-zero doctor fees.', type: 'warning' });
+      }
       if (cashCollected < medicineTotalAmount) {
-        return alert(
-          `Cash collected (Rs. ${cashCollected.toFixed(2)}) is less than medicine total (Rs. ${medicineTotalAmount.toFixed(2)})`
-        );
+        return showAlert({
+          title: 'Insufficient Cash',
+          message: `Cash collected (Rs. ${cashCollected.toFixed(2)}) is less than medicine total (Rs. ${medicineTotalAmount.toFixed(2)}).`,
+          type: 'warning',
+        });
       }
 
       // Check Inventory Stock
       for (const med of currentRecord.medicines) {
         const invMed = inventory.find((m) => m.id === med.medicineId);
-        if (!invMed) return alert(`Medicine not found in inventory.`);
+        if (!invMed) {
+          return showAlert({ title: 'Missing Medicine', message: 'Medicine not found in inventory.', type: 'error' });
+        }
         const totalUsed = currentRecord.medicines
           .filter((m) => m.medicineId === med.medicineId)
           .reduce((sum, m) => sum + m.quantity, 0);
         if (invMed.totalUnits < totalUsed) {
-          return alert(
-            `Not enough stock for ${invMed.name}. Available: ${invMed.totalUnits}, Required: ${totalUsed}`
-          );
+          return showAlert({
+            title: 'Not Enough Stock',
+            message: `Not enough stock for ${invMed.name}. Available: ${invMed.totalUnits}, Required: ${totalUsed}.`,
+            type: 'warning',
+          });
         }
       }
 
@@ -314,6 +324,8 @@ export default function Home({
         ...currentRecord,
         age: currentRecord.age || '',
         gender: currentRecord.gender || 'Male',
+        doctorName: activeDoctor?.name || clinic?.doctorName || '',
+        doctorLicense: activeDoctor?.licenseNo || clinic?.licenseNumber || '',
         doctorFees: doctorFees.toFixed(2),
         totalCashCollected: cashCollected.toFixed(2),
         createdAt: new Date().toISOString(),
@@ -346,13 +358,13 @@ export default function Home({
         }
       }
 
-      // Firestore writes
-      const docRef = await addDoc(collection(db, 'patientRecords'), newRecord);
+      // Firestore writes scoped to clinicId
+      const docRef = await addDoc(clinicCollection(clinicId, 'patientRecords'), newRecord);
       const recordWithId = { ...newRecord, id: docRef.id };
-      await setDoc(doc(db, 'patientRecords', docRef.id), { id: docRef.id }, { merge: true });
+      await setDoc(clinicDoc(clinicId, 'patientRecords', docRef.id), { id: docRef.id }, { merge: true });
 
       const batchWrites = Array.from(medicineItemsMap.entries()).map(async ([medicineId, itemsForMed]) => {
-        const medRef = doc(db, 'medicines', medicineId);
+        const medRef = clinicDoc(clinicId, 'medicines', medicineId);
         const snap = await getDoc(medRef);
         if (!snap.exists()) return;
         const fresh = snap.data();
@@ -360,6 +372,10 @@ export default function Home({
         return setDoc(medRef, updatedFields, { merge: true });
       });
       await Promise.all(batchWrites);
+      trackClinicUsage(clinicId, {
+        reads: medicineItemsMap.size,
+        writes: 2 + medicineItemsMap.size,
+      });
 
       setRecords((prev) => [...prev, recordWithId]);
       setInventory(updatedInventory);
@@ -388,14 +404,15 @@ export default function Home({
         });
         setShowReceiptModal(true);
       } else {
-        alert(
-          `Record saved successfully!\nMedicine Total: Rs. ${medicineTotalAmount.toFixed(2)}\nDoctor Fees: Rs. ${doctorFees.toFixed(2)}\nTotal Cash Collected: Rs. ${cashCollected.toFixed(2)}`
+        toast(
+          `Record saved! Meds: Rs. ${medicineTotalAmount.toFixed(0)} • Fee: Rs. ${doctorFees.toFixed(0)}`,
+          'success'
         );
       }
       resetForm();
     } catch (error) {
       console.error('Error saving record:', error);
-      alert('Failed to save: ' + error.message);
+      showAlert({ title: 'Save Failed', message: 'Failed to save: ' + error.message, type: 'error' });
     }
   };
 
@@ -432,30 +449,30 @@ export default function Home({
     return { medicineCost, medicineProfit, doctorFees, totalProfit };
   }, [records]);
 
-  // Overall summary card with 4 stat cards (rendered in left column on desktop, below OPD billing on mobile)
+  // Overall summary card with 4 stat cards (matching Image 2)
   const renderOverallSummary = () => {
     if (records.length === 0) return null;
     return (
-      <div className="bg-white rounded-2xl border-2 border-slate-200/90 border-l-4 border-l-indigo-600 shadow-sm relative">
-        <div className="bg-gradient-to-r from-slate-800 via-indigo-900 to-purple-900 text-white rounded-t-xl px-4 py-3 sm:px-5 sm:py-3.5 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+      <div className="bg-white rounded-2xl border border-teal-100 shadow-sm overflow-hidden">
+        <div className="bg-gradient-to-r from-[#0a4a6e] via-[#066d80] to-[#009999] text-white px-4 py-3 sm:px-5 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
           <div className="flex items-center gap-2">
-            <div className="p-1.5 bg-white/10 text-indigo-300 rounded-lg">
+            <div className="p-1.5 bg-white/15 rounded-lg">
               <BarChart3 size={16} />
             </div>
-            <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-white">
+            <h2 className="text-xs sm:text-sm font-bold tracking-wide text-white">
               Overall Summary (Medical Only)
             </h2>
           </div>
           <button
-            onClick={() => exportRecordsToCSV(records)}
-            className="bg-white/10 hover:bg-white/20 text-white border border-white/20 px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition active:scale-95 shadow-sm"
+            onClick={() => exportRecordsToCSV(records, clinic?.clinicName)}
+            className="bg-white/15 hover:bg-white/25 text-white border border-white/20 px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition active:scale-95 shadow-sm"
           >
             <Download size={14} />
             <span>Export to CSV</span>
           </button>
         </div>
 
-        <div className="p-3.5 sm:p-5 rounded-b-xl">
+        <div className="p-3.5 sm:p-5">
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <StatsCard title="Medicine Cost" value={enhancedOverallTotals.medicineCost} isCurrency icon={Package} color="orange" />
             <StatsCard title="Medicine Profit" value={enhancedOverallTotals.medicineProfit} isCurrency icon={TrendingUp} color="emerald" />
@@ -468,431 +485,375 @@ export default function Home({
   };
 
   return (
-    <div className="min-h-screen lg:h-screen lg:overflow-hidden bg-slate-50/70 text-slate-800 flex flex-col">
-      {/* ── Single Unified Full-Width Wrapper: Perfectly aligns header, left section, and right section ── */}
-      <div className="w-full px-3 sm:px-4 md:px-5 flex flex-col flex-1 lg:overflow-hidden">
-        {/* ── Fixed Top Header (Does not scroll, perfectly aligned with left & right sections) ── */}
-        <header className="shrink-0 pt-2.5 pb-2.5 sm:pt-3 sm:pb-3">
-          <div className="w-full bg-gradient-to-r from-slate-800 via-indigo-900 to-purple-900 text-white rounded-2xl border-2 border-slate-700/70 border-l-4 border-l-indigo-500 shadow-md px-3.5 py-2.5 sm:px-6 sm:py-3 flex justify-between items-center gap-3">
-            <div className="flex items-center gap-2.5 sm:gap-3">
-              <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-white/10 border border-white/20 flex items-center justify-center text-white shadow-md shrink-0">
-                <Activity size={20} className="stroke-[2.5] text-indigo-300" />
+    <div className="w-full p-3 sm:p-4 lg:p-5 text-slate-800">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-5 items-start">
+        {/* ════ LEFT COLUMN (8 cols): Clinical Workflow ════ */}
+        <div
+          ref={leftColRef}
+          className="lg:col-span-8 space-y-4 pb-2 lg:pb-8"
+        >
+          {/* 1. PATIENT REGISTRATION (Medivora Teal Header matching Image 2) */}
+          <div className="bg-white rounded-2xl border border-teal-100 shadow-sm relative">
+            <div className="bg-gradient-to-r from-[#0a4a6e] via-[#066d80] to-[#009999] text-white rounded-t-2xl px-4 py-3 sm:px-5 flex justify-between items-center">
+              <div className="flex items-center gap-2">
+                <div className="p-1.5 bg-white/15 rounded-lg">
+                  <User size={16} />
+                </div>
+                <h2 className="text-xs sm:text-sm font-bold tracking-wide text-white">
+                  Patient Registration
+                </h2>
               </div>
-              <div>
-                <h1 className="text-lg sm:text-2xl font-black tracking-tight leading-tight bg-gradient-to-r from-indigo-200 via-purple-200 to-pink-200 bg-clip-text text-transparent">
-                  Naeem Medicare
-                </h1>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
               <button
+                type="button"
                 onClick={resetForm}
-                className="bg-white/10 hover:bg-white/20 text-white border border-white/20 px-3 py-2 sm:px-3.5 sm:py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition active:scale-95"
+                className="bg-white/15 hover:bg-white/25 text-white border border-white/20 px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 transition active:scale-95"
                 title="Clear and reset form"
               >
-                <X size={15} />
-                <span>Clear</span>
+                <X size={13} /> Clear Form
               </button>
-              <Navigation setCurrentPage={setCurrentPage} />
             </div>
-          </div>
-        </header>
 
-        {/* ── Main Layout: Fixed on Desktop, Scrolls on Mobile ── */}
-        <main className="w-full flex-1 lg:overflow-hidden pt-1 pb-16 sm:pb-20 lg:pb-3">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-2 sm:gap-3 lg:gap-5 h-auto lg:h-full items-start">
-            {/* ════ LEFT COLUMN (8 cols): Clinical Workflow (Independent Smooth Scroll on Desktop) ════ */}
-            <div
-              ref={leftColRef}
-              className="lg:col-span-8 space-y-4 lg:h-full lg:overflow-y-auto lg:pr-1 pb-0 lg:pb-28 no-scrollbar [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
-            >
-              {/* 1. PATIENT REGISTRATION (Age and Gender removed per user request) */}
-              <div className="bg-white rounded-2xl border-2 border-slate-200/90 border-l-4 border-l-indigo-600 shadow-sm relative">
-                {/* Section Header with lighter refined gradient */}
-                <div className="bg-gradient-to-r from-slate-800 via-indigo-900 to-purple-900 text-white rounded-t-xl px-4 py-3 sm:px-5 sm:py-3.5 flex justify-between items-center">
-                  <div className="flex items-center gap-2">
-                    <div className="p-1.5 bg-white/10 text-indigo-300 rounded-lg">
-                      <User size={16} />
+            <div className="p-3.5 sm:p-5 rounded-b-2xl">
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-start">
+                {/* Patient Name with autocomplete */}
+                <div className="sm:col-span-8 relative" ref={inputRef}>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Patient Name <span className="text-red-500">*</span>
+                  </label>
+                  <div className="relative">
+                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
+                      <User size={15} />
                     </div>
-                    <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-white">
-                      Patient Registration
-                    </h2>
+                    <input
+                      type="text"
+                      placeholder="Type or select patient name..."
+                      value={currentRecord.patientName}
+                      onChange={handlePatientNameChange}
+                      onFocus={() => {
+                        if (patientSuggestions.length > 0) setShowSuggestions(true);
+                      }}
+                      className="w-full pl-9 pr-3.5 py-2.5 border border-slate-300 rounded-xl focus:ring-2 focus:ring-[#009999] focus:border-[#009999] outline-none text-sm font-medium bg-slate-50/50 focus:bg-white transition"
+                    />
                   </div>
+                  {showSuggestions && (
+                    <ul className="absolute z-50 w-full mt-1 bg-white border border-teal-200 rounded-xl shadow-2xl max-h-56 overflow-y-auto divide-y divide-gray-100">
+                      {filteredSuggestions.length > 0 ? (
+                        filteredSuggestions.map((item, index) => (
+                          <li
+                            key={index}
+                            className="px-4 py-2.5 hover:bg-teal-50 cursor-pointer transition-colors flex justify-between items-center text-gray-800"
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              selectPatient(item);
+                            }}
+                          >
+                            <span className="font-semibold text-sm">{item.name}</span>
+                            <span dir="ltr" className="text-xs text-gray-500">
+                              {item.count > 1 ? `${item.count}x • ` : ''}
+                              {formatDateDDMMMYYYY(item.lastVisit)}
+                            </span>
+                          </li>
+                        ))
+                      ) : currentRecord.patientName.trim().length > 1 ? (
+                        <li className="px-4 py-3 text-xs text-gray-500 italic">
+                          New patient – will be registered automatically
+                        </li>
+                      ) : null}
+                    </ul>
+                  )}
                 </div>
 
-                <div className="p-3.5 sm:p-5 rounded-b-xl">
-                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-start">
-                    {/* Patient Name with autocomplete (8 cols desktop, full width mobile) */}
-                    <div className="sm:col-span-8 relative" ref={inputRef}>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">
-                        Patient Name <span className="text-red-500">*</span>
-                      </label>
-                      <div className="relative">
-                        <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
-                          <User size={15} />
-                        </div>
-                        <input
-                          type="text"
-                          placeholder="Type or select patient name..."
-                          value={currentRecord.patientName}
-                          onChange={handlePatientNameChange}
-                          onFocus={() => {
-                            if (patientSuggestions.length > 0) setShowSuggestions(true);
-                          }}
-                          className="w-full pl-9 pr-3.5 py-2.5 border-2 border-slate-300 border-l-4 border-l-indigo-600 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-600 outline-none text-sm font-medium bg-slate-50/50 focus:bg-white transition"
-                        />
-                      </div>
-                      {/* Unclipped High Z-Index Suggestions Dropdown */}
-                      {showSuggestions && (
-                        <ul className="absolute z-50 w-full mt-1 bg-white border-2 border-slate-300 rounded-xl shadow-2xl max-h-56 overflow-y-auto divide-y divide-gray-100">
-                          {filteredSuggestions.length > 0 ? (
-                            filteredSuggestions.map((item, index) => (
-                              <li
-                                key={index}
-                                className="px-4 py-2.5 hover:bg-indigo-50 cursor-pointer transition-colors flex justify-between items-center text-gray-800"
-                                onMouseDown={(e) => {
-                                  e.preventDefault();
-                                  e.stopPropagation();
-                                  selectPatient(item);
-                                }}
-                              >
-                                <span className="font-semibold text-sm">{item.name}</span>
-                                <span className="text-xs text-gray-500">
-                                  {item.count > 1 ? `${item.count}x • ` : ''}
-                                  {item.lastVisit}
-                                </span>
-                              </li>
-                            ))
-                          ) : currentRecord.patientName.trim().length > 1 ? (
-                            <li className="px-4 py-3 text-xs text-gray-500 italic">
-                              New patient – will be registered automatically
-                            </li>
-                          ) : null}
-                        </ul>
-                      )}
-                    </div>
-
-                    {/* Record Date - Auto default to today (4 cols desktop, full width mobile) */}
-                    <div className="sm:col-span-4">
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">
-                        Record Date <span className="text-red-500">*</span>
-                      </label>
-                      <input
-                        type="date"
-                        value={currentRecord.date || getCurrentDate()}
-                        onChange={(e) => setCurrentRecord({ ...currentRecord, date: e.target.value })}
-                        className="w-full px-3 py-2.5 border-2 border-slate-300 border-l-4 border-l-indigo-600 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-600 outline-none text-sm font-medium bg-slate-50/50 focus:bg-white transition"
-                      />
-                    </div>
-                  </div>
+                {/* Record Date (Strict LTR DD-MMM-YYYY e.g. 26-Dec-2026) */}
+                <div className="sm:col-span-4">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Record Date <span className="text-red-500">*</span>
+                  </label>
+                  <DateInput
+                    value={currentRecord.date || getCurrentDate()}
+                    onChange={(e) => setCurrentRecord({ ...currentRecord, date: e.target.value })}
+                    className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl focus-within:ring-2 focus-within:ring-[#009999] focus-within:border-[#009999] text-sm bg-slate-50/50 hover:bg-white transition"
+                  />
                 </div>
               </div>
+            </div>
+          </div>
 
-              {/* 2. DIAGNOSIS & CLINICAL NOTES */}
-              <div className="bg-white rounded-2xl border-2 border-slate-200/90 border-l-4 border-l-indigo-600 shadow-sm relative">
-                {/* Section Header with lighter refined gradient */}
-                <div className="bg-gradient-to-r from-slate-800 via-indigo-900 to-purple-900 text-white rounded-t-xl px-4 py-3 sm:px-5 sm:py-3.5 flex justify-between items-center">
-                  <div className="flex items-center gap-2">
-                    <div className="p-1.5 bg-white/10 text-indigo-300 rounded-lg">
-                      <Stethoscope size={16} />
-                    </div>
-                    <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-white">
-                      Diagnosis & Clinical Notes <span className="text-red-400">*</span>
-                    </h2>
+          {/* 2. DIAGNOSIS & CLINICAL NOTES */}
+          <div className="bg-white rounded-2xl border border-teal-100 shadow-sm relative">
+            <div className="bg-gradient-to-r from-[#0a4a6e] via-[#066d80] to-[#009999] text-white rounded-t-2xl px-4 py-3 sm:px-5 flex justify-between items-center">
+              <div className="flex items-center gap-2">
+                <div className="p-1.5 bg-white/15 rounded-lg">
+                  <Stethoscope size={16} />
+                </div>
+                <h2 className="text-xs sm:text-sm font-bold tracking-wide text-white">
+                  Diagnosis & Clinical Notes <span className="text-rose-300">*</span>
+                </h2>
+              </div>
+            </div>
+
+            <div className="p-3.5 sm:p-5 rounded-b-2xl">
+              <div className="flex flex-wrap items-center gap-1.5 mb-2.5">
+                <span className="text-[11px] font-semibold text-slate-400 mr-1">Quick tags:</span>
+                {['Viral Fever', 'Hypertension', 'Type 2 DM', 'URI / Cough', 'Gastritis'].map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    onClick={() => {
+                      setCurrentRecord((prev) => ({
+                        ...prev,
+                        diagnosis: prev.diagnosis.trim() ? `${prev.diagnosis.trim()}, ${tag}` : tag,
+                      }));
+                    }}
+                    className="text-[11px] font-semibold bg-teal-50/70 hover:bg-teal-100 text-[#073049] px-2.5 py-1 rounded-lg border border-teal-200/70 transition active:scale-95"
+                  >
+                    + {tag}
+                  </button>
+                ))}
+              </div>
+
+              <textarea
+                rows={2}
+                placeholder="Enter clinical assessment, symptoms and diagnosis..."
+                value={currentRecord.diagnosis}
+                onChange={(e) => setCurrentRecord({ ...currentRecord, diagnosis: e.target.value })}
+                className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl focus:ring-2 focus:ring-[#009999] focus:border-[#009999] outline-none text-sm font-medium bg-slate-50/50 focus:bg-white transition"
+              />
+            </div>
+          </div>
+
+          {/* 3. VITAL SIGNS MEASUREMENT */}
+          <div className="bg-white rounded-2xl border border-teal-100 shadow-sm relative">
+            <div className="bg-gradient-to-r from-[#0a4a6e] via-[#066d80] to-[#009999] text-white rounded-t-2xl px-4 py-3 sm:px-5 flex justify-between items-center">
+              <div className="flex items-center gap-2">
+                <div className="p-1.5 bg-white/15 rounded-lg">
+                  <Activity size={16} />
+                </div>
+                <h2 className="text-xs sm:text-sm font-bold tracking-wide text-white">
+                  Vital Signs Measurement
+                </h2>
+              </div>
+            </div>
+
+            <div className="p-3.5 sm:p-5 rounded-b-2xl">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
+                {/* Blood Pressure */}
+                <div className="bg-slate-50/70 border border-slate-200 rounded-xl p-3 focus-within:border-[#009999] focus-within:bg-white transition">
+                  <div className="flex items-center gap-1.5 mb-1">
+                    <Heart size={14} className="text-sky-600" />
+                    <label className="text-[11px] font-bold text-slate-700">Blood Pressure</label>
                   </div>
+                  <input
+                    type="text"
+                    placeholder="120/80"
+                    value={currentRecord.bloodPressure}
+                    onChange={(e) => setCurrentRecord({ ...currentRecord, bloodPressure: e.target.value })}
+                    className="w-full bg-transparent outline-none font-extrabold text-base text-[#0a2e52]"
+                  />
+                  <p className="text-[10px] text-slate-400 mt-0.5">mmHg</p>
                 </div>
 
-                <div className="p-3.5 sm:p-5 rounded-b-xl">
-                  {/* Quick tags */}
-                  <div className="flex flex-wrap items-center gap-1.5 mb-2.5">
-                    <span className="text-[11px] font-semibold text-slate-400 mr-1">Quick tags:</span>
-                    {[
-                      'Viral Fever',
-                      'Hypertension',
-                      'Type 2 DM',
-                      'URI / Cough',
-                      'Gastritis',
-                    ].map((tag) => (
-                      <button
-                        key={tag}
-                        type="button"
-                        onClick={() => {
-                          setCurrentRecord((prev) => ({
-                            ...prev,
-                            diagnosis: prev.diagnosis.trim()
-                              ? `${prev.diagnosis.trim()}, ${tag}`
-                              : tag,
-                          }));
-                        }}
-                        className="text-[11px] font-semibold bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-600 px-2.5 py-1 rounded-lg border border-slate-200/80 transition active:scale-95"
-                      >
-                        + {tag}
-                      </button>
-                    ))}
+                {/* Glucose */}
+                <div className="bg-slate-50/70 border border-slate-200 rounded-xl p-3 focus-within:border-[#009999] focus-within:bg-white transition">
+                  <div className="flex items-center gap-1.5 mb-1">
+                    <Droplets size={14} className="text-rose-500" />
+                    <label className="text-[11px] font-bold text-slate-700">Glucose</label>
                   </div>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    placeholder="110"
+                    value={currentRecord.glucose}
+                    onChange={(e) => {
+                      const val = e.target.value.replace(/[^0-9.]/g, '');
+                      if ((val.match(/\./g) || []).length <= 1) {
+                        setCurrentRecord({ ...currentRecord, glucose: val });
+                      }
+                    }}
+                    className="w-full bg-transparent outline-none font-extrabold text-base text-[#0a2e52]"
+                  />
+                  <p className="text-[10px] text-slate-400 mt-0.5">mg/dL</p>
+                </div>
 
-                  <textarea
-                    rows={2}
-                    placeholder="Enter clinical assessment, symptoms and diagnosis."
-                    value={currentRecord.diagnosis}
-                    onChange={(e) => setCurrentRecord({ ...currentRecord, diagnosis: e.target.value })}
-                    className="w-full px-3.5 py-2.5 border-2 border-slate-300 border-l-4 border-l-indigo-600 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-600 outline-none text-sm font-medium bg-slate-50/50 focus:bg-white transition"
+                {/* Temperature */}
+                <div className="bg-slate-50/70 border border-slate-200 rounded-xl p-3 focus-within:border-[#009999] focus-within:bg-white transition">
+                  <div className="flex items-center gap-1.5 mb-1">
+                    <Thermometer size={14} className="text-amber-500" />
+                    <label className="text-[11px] font-bold text-slate-700">Temperature</label>
+                  </div>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    placeholder="98.6"
+                    value={currentRecord.temperature}
+                    onChange={(e) => {
+                      const val = e.target.value.replace(/[^0-9.]/g, '');
+                      if ((val.match(/\./g) || []).length <= 1) {
+                        setCurrentRecord({ ...currentRecord, temperature: val });
+                      }
+                    }}
+                    className="w-full bg-transparent outline-none font-extrabold text-base text-[#0a2e52]"
+                  />
+                  <p className="text-[10px] text-slate-400 mt-0.5">°F</p>
+                </div>
+
+                {/* Pulse / SpO2 */}
+                <div className="bg-slate-50/70 border border-slate-200 rounded-xl p-3 focus-within:border-[#009999] focus-within:bg-white transition">
+                  <div className="flex items-center gap-1.5 mb-1">
+                    <Activity size={14} className="text-[#009999]" />
+                    <label className="text-[11px] font-bold text-slate-700">Pulse / SpO2</label>
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="78 / 98%"
+                    value={currentRecord.pulse}
+                    onChange={(e) => setCurrentRecord({ ...currentRecord, pulse: e.target.value })}
+                    className="w-full bg-transparent outline-none font-extrabold text-base text-[#0a2e52]"
+                  />
+                  <p className="text-[10px] text-slate-400 mt-0.5">bpm / % Oxygen</p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 4. MEDICINE */}
+          <div className="bg-white rounded-2xl border border-teal-100 shadow-sm relative">
+            <div className="bg-gradient-to-r from-[#0a4a6e] via-[#066d80] to-[#009999] text-white rounded-t-2xl px-4 py-3 sm:px-5 flex flex-wrap justify-between items-center gap-2">
+              <div className="flex items-center gap-2">
+                <div className="p-1.5 bg-white/15 rounded-lg">
+                  <Package size={16} />
+                </div>
+                <h2 className="text-xs sm:text-sm font-bold tracking-wide text-white">
+                  Medicine
+                </h2>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold text-white bg-white/15 border border-white/25 px-2.5 py-1 rounded-lg">
+                  MEDS TOTAL: Rs. {medicineTotalAmount.toFixed(2)}
+                </span>
+                <span className="text-xs font-bold text-teal-100 bg-black/20 px-2.5 py-1 rounded-lg">
+                  {currentRecord.medicines.length} {currentRecord.medicines.length === 1 ? 'item' : 'items'}
+                </span>
+              </div>
+            </div>
+
+            <div className="p-3.5 sm:p-5 rounded-b-2xl">
+              <AddMedicineForm
+                inventory={inventory}
+                setInventory={setInventory}
+                currentRecord={currentRecord}
+                setCurrentRecord={setCurrentRecord}
+              />
+            </div>
+          </div>
+
+          {/* 5. OVERALL SUMMARY (Desktop) */}
+          <div className="hidden lg:block">{renderOverallSummary()}</div>
+        </div>
+
+        {/* ════ RIGHT COLUMN (4 cols): OPD Billing Summary (Sticky on Desktop, Matching Image 2) ════ */}
+        <div className="lg:col-span-4 space-y-4 lg:sticky lg:top-20">
+          <div className="bg-white rounded-2xl border border-teal-100 shadow-md overflow-hidden">
+            <div className="bg-gradient-to-r from-[#0a4a6e] via-[#066d80] to-[#00a6a6] text-white p-4 sm:p-5">
+              <div className="flex items-center gap-2 text-xs font-bold text-teal-100 mb-2">
+                <Receipt size={15} />
+                <span>OPD Billing Summary</span>
+              </div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-3xl font-black tracking-tight text-white">
+                  Rs. {grandPayableAmount.toFixed(2)}
+                </span>
+                <span className="text-xs text-teal-100/80 font-semibold">(Total)</span>
+              </div>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-4">
+              {/* Total Cash Collected Input */}
+              <div className="border-2 border-teal-200 bg-[#f4fbfc] rounded-xl p-3 focus-within:border-[#009999] focus-within:bg-white transition">
+                <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                  Total Cash Collected (Rs.) <span className="text-red-500">*</span>
+                </label>
+                <div className="flex items-center text-2xl font-black text-[#0a2e52]">
+                  <span className="text-slate-400 mr-1.5 font-semibold text-lg">Rs.</span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    placeholder="0.00"
+                    value={currentRecord.totalCashCollected}
+                    onChange={(e) => {
+                      const val = e.target.value.replace(/[^0-9.]/g, '');
+                      if ((val.match(/\./g) || []).length <= 1) {
+                        setCurrentRecord({ ...currentRecord, totalCashCollected: val });
+                      }
+                    }}
+                    className="w-full bg-transparent outline-none font-black text-2xl text-[#0a2e52]"
                   />
                 </div>
               </div>
 
-              {/* 3. VITAL SIGNS MEASUREMENT */}
-              <div className="bg-white rounded-2xl border-2 border-slate-200/90 border-l-4 border-l-indigo-600 shadow-sm relative">
-                {/* Section Header with lighter refined gradient */}
-                <div className="bg-gradient-to-r from-slate-800 via-indigo-900 to-purple-900 text-white rounded-t-xl px-4 py-3 sm:px-5 sm:py-3.5 flex justify-between items-center">
-                  <div className="flex items-center gap-2">
-                    <div className="p-1.5 bg-white/10 text-rose-300 rounded-lg">
-                      <Heart size={16} />
-                    </div>
-                    <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-white">
-                      Vital Signs Measurement
-                    </h2>
-                  </div>
+              {/* 4 Financial Stat Cards (2x2 Grid) */}
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                  <p className="text-[11px] font-bold text-slate-500">Medicine Total</p>
+                  <p className="text-base sm:text-lg font-black text-[#0a2e52] mt-0.5">
+                    Rs. {medicineTotalAmount.toFixed(2)}
+                  </p>
                 </div>
 
-                <div className="p-3.5 sm:p-5 rounded-b-xl">
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
-                    {/* Blood Pressure */}
-                    <div className="bg-slate-50/70 border-2 border-slate-300 border-l-4 border-l-rose-500 rounded-xl p-3 focus-within:border-rose-600 focus-within:bg-white transition">
-                      <div className="flex justify-between items-center mb-1">
-                        <label className="text-[11px] font-bold text-slate-700">Blood Pressure</label>
-                        <Heart size={13} className="text-rose-500" />
-                      </div>
-                      <input
-                        type="text"
-                        placeholder="120/80"
-                        value={currentRecord.bloodPressure}
-                        onChange={(e) => setCurrentRecord({ ...currentRecord, bloodPressure: e.target.value })}
-                        className="w-full bg-transparent outline-none font-bold text-base text-slate-900"
-                      />
-                      <p className="text-[10px] text-slate-400 mt-0.5">Standard mmHg</p>
-                    </div>
-
-                    {/* RBS / Glucose */}
-                    <div className="bg-slate-50/70 border-2 border-slate-300 border-l-4 border-l-amber-500 rounded-xl p-3 focus-within:border-amber-600 focus-within:bg-white transition">
-                      <div className="flex justify-between items-center mb-1">
-                        <label className="text-[11px] font-bold text-slate-700">Glucose</label>
-                        <Droplets size={13} className="text-amber-500" />
-                      </div>
-                      <input
-                        type="text"
-                        inputMode="decimal"
-                        placeholder="110"
-                        value={currentRecord.glucose}
-                        onChange={(e) => {
-                          const val = e.target.value.replace(/[^0-9.]/g, '');
-                          if ((val.match(/\./g) || []).length <= 1) {
-                            setCurrentRecord({ ...currentRecord, glucose: val });
-                          }
-                        }}
-                        className="w-full bg-transparent outline-none font-bold text-base text-slate-900"
-                      />
-                      <p className="text-[10px] text-slate-400 mt-0.5">Unit: mg/dL</p>
-                    </div>
-
-                    {/* Temperature */}
-                    <div className="bg-slate-50/70 border-2 border-slate-300 border-l-4 border-l-orange-500 rounded-xl p-3 focus-within:border-orange-600 focus-within:bg-white transition">
-                      <div className="flex justify-between items-center mb-1">
-                        <label className="text-[11px] font-bold text-slate-700">Temperature</label>
-                        <Thermometer size={13} className="text-orange-500" />
-                      </div>
-                      <input
-                        type="text"
-                        inputMode="decimal"
-                        placeholder="98.6"
-                        value={currentRecord.temperature}
-                        onChange={(e) => {
-                          const val = e.target.value.replace(/[^0-9.]/g, '');
-                          if ((val.match(/\./g) || []).length <= 1) {
-                            setCurrentRecord({ ...currentRecord, temperature: val });
-                          }
-                        }}
-                        className="w-full bg-transparent outline-none font-bold text-base text-slate-900"
-                      />
-                      <p className="text-[10px] text-slate-400 mt-0.5">Degrees °F</p>
-                    </div>
-
-                    {/* Pulse / SpO2 */}
-                    <div className="bg-slate-50/70 border-2 border-slate-300 border-l-4 border-l-teal-500 rounded-xl p-3 focus-within:border-teal-600 focus-within:bg-white transition">
-                      <div className="flex justify-between items-center mb-1">
-                        <label className="text-[11px] font-bold text-slate-700">Pulse / SpO2</label>
-                        <Activity size={13} className="text-teal-500" />
-                      </div>
-                      <input
-                        type="text"
-                        placeholder="78 / 98%"
-                        value={currentRecord.pulse}
-                        onChange={(e) => setCurrentRecord({ ...currentRecord, pulse: e.target.value })}
-                        className="w-full bg-transparent outline-none font-bold text-base text-slate-900"
-                      />
-                      <p className="text-[10px] text-slate-400 mt-0.5">bpm / % Oxygen</p>
-                    </div>
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                  <div className="flex justify-between items-center">
+                    <p className="text-[11px] font-bold text-slate-500">Doctor Fee</p>
+                    <span className="text-[9px] font-bold bg-teal-100 text-[#073049] px-1.5 py-0.5 rounded">Auto</span>
                   </div>
+                  <p className="text-base sm:text-lg font-black text-[#0a4a6e] mt-0.5">
+                    Rs. {calculatedDoctorFees().toFixed(2)}
+                  </p>
+                </div>
+
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                  <p className="text-[11px] font-bold text-slate-500">Total Discount</p>
+                  <p className="text-base sm:text-lg font-black text-amber-600 mt-0.5">
+                    Rs. {totalMedicineDiscounts.toFixed(2)}
+                  </p>
+                </div>
+
+                <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3">
+                  <p className="text-[11px] font-bold text-emerald-800">Balance / Change</p>
+                  <p className="text-base sm:text-lg font-black text-emerald-700 mt-0.5">
+                    Rs. {(parseFloat(currentRecord.totalCashCollected || 0) - medicineTotalAmount).toFixed(2)}
+                  </p>
                 </div>
               </div>
 
-              {/* 4. MEDICINE */}
-              <div className="bg-white rounded-2xl border-2 border-slate-200/90 border-l-4 border-l-indigo-600 shadow-sm relative">
-                {/* Section Header with lighter refined gradient */}
-                <div className="bg-gradient-to-r from-slate-800 via-indigo-900 to-purple-900 text-white rounded-t-xl px-4 py-3 sm:px-5 sm:py-3.5 flex justify-between items-center">
-                  <div className="flex items-center gap-2">
-                    <div className="p-1.5 bg-white/10 text-emerald-300 rounded-lg">
-                      <Package size={16} />
-                    </div>
-                    <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-white">
-                      Medicine
-                    </h2>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-bold text-emerald-300 bg-emerald-500/20 border border-emerald-400/30 px-2.5 py-1 rounded-lg">
-                      MEDS TOTAL: Rs. {medicineTotalAmount.toFixed(2)}
-                    </span>
-                    <span className="text-xs font-bold text-slate-200 bg-white/10 px-2.5 py-1 rounded-lg">
-                      {currentRecord.medicines.length} {currentRecord.medicines.length === 1 ? 'item' : 'items'}
-                    </span>
-                  </div>
-                </div>
+              {/* Action Buttons (Teal Save & Print matching Image 2) */}
+              <div className="space-y-2.5 pt-1">
+                <button
+                  onClick={() => saveRecord(true)}
+                  disabled={!currentRecord.patientName.trim() || !currentRecord.diagnosis.trim()}
+                  className="w-full bg-gradient-to-r from-[#009999] to-[#00a8a8] hover:from-[#008282] hover:to-[#009090] text-white font-bold py-3.5 px-4 rounded-xl shadow-md shadow-teal-600/20 flex items-center justify-center gap-2 transition active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Receipt size={18} />
+                  <span>Save & Print Bill</span>
+                </button>
 
-                {/* Integrated AddMedicineForm */}
-                <div className="p-3.5 sm:p-5 rounded-b-xl">
-                  <AddMedicineForm
-                    inventory={inventory}
-                    setInventory={setInventory}
-                    currentRecord={currentRecord}
-                    setCurrentRecord={setCurrentRecord}
-                  />
-                </div>
-              </div>
-
-              {/* 5. OVERALL SUMMARY (Desktop Only: In left column below Medicine) */}
-              <div className="hidden lg:block">
-                {renderOverallSummary()}
-              </div>
-            </div>
-
-            {/* ════ RIGHT COLUMN (4 cols): OPD Billing & Actions (100% Static on Desktop, Zero Movement) ════ */}
-            <div className="lg:col-span-4 space-y-4 self-start">
-              <div className="bg-white rounded-2xl border-2 border-slate-200/90 border-l-4 border-l-indigo-600 shadow-md overflow-hidden">
-                {/* Top Banner (Matching lighter refined gradient) */}
-                <div className="bg-gradient-to-r from-slate-800 via-indigo-900 to-purple-900 text-white p-4 sm:p-5">
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="text-[10px] font-bold uppercase tracking-wider bg-white/10 px-2.5 py-0.5 rounded-full text-indigo-200 flex items-center gap-1.5">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                      OPD Billing Summary
-                    </span>
-                  </div>
-
-                  <div className="flex items-baseline gap-2 mt-0.5">
-                    <span className="text-2xl sm:text-3xl font-black tracking-tight text-white">
-                      Rs. {grandPayableAmount.toFixed(2)}
-                    </span>
-                    <span className="text-xs text-white/60 font-semibold">(Total)</span>
-                  </div>
-                </div>
-
-                {/* Billing Body */}
-                <div className="p-3.5 sm:p-5 space-y-4">
-                  {/* Total Cash Collected Input */}
-                  <div className="border-2 border-indigo-300 border-l-4 border-l-indigo-600 bg-indigo-50/40 rounded-xl p-3 focus-within:border-indigo-600 focus-within:bg-white transition">
-                    <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
-                      Total Cash Collected (Rs.) <span className="text-red-500">*</span>
-                    </label>
-                    <div className="flex items-center text-2xl font-black text-indigo-950">
-                      <span className="text-slate-400 mr-1.5 font-normal text-lg">Rs.</span>
-                      <input
-                        type="text"
-                        inputMode="decimal"
-                        placeholder="0.00"
-                        value={currentRecord.totalCashCollected}
-                        onChange={(e) => {
-                          const val = e.target.value.replace(/[^0-9.]/g, '');
-                          if ((val.match(/\./g) || []).length <= 1) {
-                            setCurrentRecord({ ...currentRecord, totalCashCollected: val });
-                          }
-                        }}
-                        className="w-full bg-transparent outline-none font-black text-2xl text-indigo-950"
-                      />
-                    </div>
-                  </div>
-
-                  {/* 4 Financial Stat Cards (2x2 Grid) */}
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div className="bg-slate-50 border-2 border-slate-200 border-l-4 border-l-slate-700 rounded-xl p-2.5 sm:p-3">
-                      <p className="text-[10px] sm:text-[11px] font-bold text-slate-500 uppercase tracking-wide">Medicine Total</p>
-                      <p className="text-base sm:text-lg font-black text-slate-900 mt-0.5">
-                        Rs. {medicineTotalAmount.toFixed(2)}
-                      </p>
-                    </div>
-
-                    <div className="bg-slate-50 border-2 border-slate-200 border-l-4 border-l-indigo-600 rounded-xl p-2.5 sm:p-3">
-                      <div className="flex justify-between items-center">
-                        <p className="text-[10px] sm:text-[11px] font-bold text-slate-500 uppercase tracking-wide">Doctor Fee</p>
-                        <span className="text-[9px] font-bold bg-indigo-100 text-indigo-700 px-1 py-0.5 rounded">Auto</span>
-                      </div>
-                      <p className="text-base sm:text-lg font-black text-indigo-700 mt-0.5">
-                        Rs. {calculatedDoctorFees().toFixed(2)}
-                      </p>
-                    </div>
-
-                    <div className="bg-slate-50 border-2 border-slate-200 border-l-4 border-l-amber-500 rounded-xl p-2.5 sm:p-3">
-                      <p className="text-[10px] sm:text-[11px] font-bold text-slate-500 uppercase tracking-wide">Total Discount</p>
-                      <p className="text-base sm:text-lg font-black text-amber-600 mt-0.5">
-                        Rs. {totalMedicineDiscounts.toFixed(2)}
-                      </p>
-                    </div>
-
-                    <div className="bg-emerald-50/70 border-2 border-emerald-200 border-l-4 border-l-emerald-600 rounded-xl p-2.5 sm:p-3">
-                      <p className="text-[10px] sm:text-[11px] font-bold text-emerald-800 uppercase tracking-wide">Balance / Change</p>
-                      <p className="text-base sm:text-lg font-black text-emerald-700 mt-0.5">
-                        Rs. {(parseFloat(currentRecord.totalCashCollected || 0) - medicineTotalAmount).toFixed(2)}
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Action Buttons: Save & Print Bill & Save Record Only */}
-                  {/* Note: No keyboard shortcuts (no F9, Ctrl+S) per user instructions */}
-                  <div className="space-y-2.5 pt-1">
-                    <button
-                      onClick={() => saveRecord(true)}
-                      disabled={!currentRecord.patientName.trim() || !currentRecord.diagnosis.trim()}
-                      className="w-full bg-gradient-to-r from-emerald-600 to-green-600 hover:from-emerald-700 hover:to-green-700 text-white font-bold py-3.5 px-4 rounded-xl shadow-md flex items-center justify-center gap-2 transition active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                      <Receipt size={18} />
-                      <span>Save & Print Bill</span>
-                    </button>
-
-                    <button
-                      onClick={() => saveRecord(false)}
-                      disabled={!currentRecord.patientName.trim() || !currentRecord.diagnosis.trim()}
-                      className="w-full bg-slate-800 hover:bg-slate-900 text-white font-bold py-3 px-4 rounded-xl shadow-sm flex items-center justify-center gap-2 transition active:scale-95 disabled:bg-gray-300 disabled:cursor-not-allowed"
-                    >
-                      <Calculator size={18} />
-                      <span>Save Record Only</span>
-                    </button>
-                  </div>
-
-                  {/* Footer preview note */}
-                  <div className="flex justify-between items-center text-[10px] text-slate-400 pt-3 border-t border-gray-100">
-                  </div>
-                </div>
-              </div>
-
-              {/* 5. OVERALL SUMMARY (Mobile Only: Placed below OPD Billing) */}
-              <div className="block lg:hidden pb-10">
-                {renderOverallSummary()}
+                <button
+                  onClick={() => saveRecord(false)}
+                  disabled={!currentRecord.patientName.trim() || !currentRecord.diagnosis.trim()}
+                  className="w-full bg-slate-200 hover:bg-slate-300 text-[#0a2e52] font-bold py-3 px-4 rounded-xl shadow-xs flex items-center justify-center gap-2 transition active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Calculator size={18} />
+                  <span>Save Record Only</span>
+                </button>
               </div>
             </div>
           </div>
-        </main>
+
+          {/* 5. OVERALL SUMMARY (Mobile Only) */}
+          <div className="block lg:hidden pb-8">{renderOverallSummary()}</div>
+        </div>
       </div>
 
-      {/* ── 57mm Thermal Receipt Modal ── */}
+      {/* ── 80mm Thermal Receipt Modal ── */}
       {showReceiptModal && receiptModalData && (
         <ReceiptModal
           isOpen={showReceiptModal}

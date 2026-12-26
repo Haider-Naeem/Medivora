@@ -1,9 +1,11 @@
 import React, { useState, useMemo } from 'react';
 import { Calculator, Home, Download, Search, Calendar, TrendingUp, DollarSign, Trash2, ChevronLeft, ChevronRight, Printer } from 'lucide-react';
-import { deleteDoc, doc } from 'firebase/firestore';
-import { db } from '../utils/firebase';
+import { deleteDoc, clinicDoc } from '../utils/firebase';
+import { useAuth } from '../context/AuthContext';
+import { useDialog } from '../context/DialogContext';
 import { calculateRecordTotals, exportToCSV } from '../utils/calculations';
 import ReceiptModal, { cleanMedicineNameOnly } from './ReceiptModal';
+import { formatDateDDMMMYYYY } from '../utils/dateUtils';
 
 // Modern StatsCard Component (matching SalesTab style)
 function StatsCard({ title, value, isCurrency = false, icon: Icon, color = 'purple' }) {
@@ -41,6 +43,8 @@ function StatsCard({ title, value, isCurrency = false, icon: Icon, color = 'purp
 }
 
 export default function DailyRecords({ records, setCurrentPage: onSetCurrentPage }) {
+  const { clinicId, clinic } = useAuth();
+  const { showAlert, showConfirm, toast } = useDialog();
   const [recordsFilter, setRecordsFilter] = useState('all');
   const [customStartDate, setCustomStartDate] = useState('');
   const [customEndDate, setCustomEndDate] = useState('');
@@ -222,98 +226,86 @@ export default function DailyRecords({ records, setCurrentPage: onSetCurrentPage
     }
   };
 
-  // Delete period records
+  // Delete period records (custom confirmation dialogs, zero browser prompts)
   const deletePeriodRecords = async () => {
     const filtered = getFilteredRecords();
 
     if (filtered.length === 0) {
-      return alert("No records to delete in this period");
+      return showAlert({ title: 'No Records', message: "No records to delete in this period.", type: 'warning' });
     }
 
     if (recordsFilter !== 'custom') {
-      return alert("Please select 'Custom Range' to specify exact period for deletion.\n\nThis prevents accidental deletion of all records.");
+      return showAlert({
+        title: 'Select Custom Range',
+        message: "Please select 'Custom Range' to specify the exact period for deletion.\n\nThis prevents accidental deletion of all records.",
+        type: 'warning',
+      });
     }
 
     if (!customStartDate || !customEndDate) {
-      return alert("Please select both start and end dates");
+      return showAlert({ title: 'Dates Required', message: "Please select both start and end dates.", type: 'warning' });
     }
 
-    const confirmMsg = `PERMANENT DELETION WARNING
+    const firstConfirm = await showConfirm({
+      title: `Delete ${filtered.length} Patient Records?`,
+      message:
+        `Period: ${customStartDate} to ${customEndDate}\n\n` +
+        `• Permanently deletes all patient records in this period\n` +
+        `• Inventory stock will NOT be affected\n\n` +
+        `Medicine Sale: ₨${overallStats.medicineSale.toFixed(0)} | Total Profit: ₨${overallStats.totalProfit.toFixed(0)}`,
+      confirmText: 'Continue',
+      danger: true,
+    });
+    if (!firstConfirm) return;
 
-You are about to DELETE ${filtered.length} patient records from:
-${customStartDate} to ${customEndDate}
-
-This action will:
-- Permanently delete all patient records in this period
-- NOT restore inventory stock (inventory remains as is)
-- Cannot be undone
-
-RECOMMENDED: Export data to CSV first!
-
-Total Medicine Sale to be deleted: ₨${overallStats.medicineSale.toFixed(0)}
-Total Medicine Profit to be deleted: ₨${overallStats.medicineProfit.toFixed(0)}
-Total Doctor Fees to be deleted: ₨${overallStats.doctorFees.toFixed(0)}
-Total Profit to be deleted: ₨${overallStats.totalProfit.toFixed(0)}
-
-Type 'DELETE' to confirm:`;
-
-    const userInput = prompt(confirmMsg);
-
-    if (userInput !== 'DELETE') {
-      return alert("Deletion cancelled");
-    }
-
-    if (!confirm(`FINAL CONFIRMATION\n\nAre you absolutely sure you want to delete ${filtered.length} records?\n\nThis CANNOT be undone!`)) {
-      return;
-    }
+    const finalConfirm = await showConfirm({
+      title: 'Final Confirmation',
+      message: `Are you absolutely sure you want to permanently delete ${filtered.length} records? This cannot be undone.`,
+      confirmText: 'Delete Permanently',
+      danger: true,
+    });
+    if (!finalConfirm) return;
 
     try {
-      for (const record of filtered) {
-        if (record.id) {
-          await deleteDoc(doc(db, 'dailyRecords', record.id));
-        }
-      }
-
-      alert(`Successfully deleted ${filtered.length} patient records.\n\nInventory stock was NOT affected.`);
+      await Promise.all(
+        filtered
+          .filter((r) => r.id)
+          .map((record) => deleteDoc(clinicDoc(clinicId, 'patientRecords', record.id)))
+      );
+      toast(`Deleted ${filtered.length} patient records. Inventory stock unchanged.`, 'success');
     } catch (err) {
       console.error('Delete error:', err);
-      alert("Error deleting records. Please try again.");
+      showAlert({ title: 'Delete Failed', message: "Error deleting records. Please try again.", type: 'error' });
     }
   };
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-green-50 via-emerald-50 to-teal-50 p-3 sm:p-6 pb-16 sm:pb-20">
+    <div className="p-3 sm:p-5 lg:p-6 pb-16 sm:pb-20">
       <div className="w-full pb-4 sm:pb-6">
 
         {/* Header */}
-        <div className="bg-white rounded-2xl shadow-lg border-2 border-green-200 p-6 mb-6">
-          <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
+        <div className="bg-white rounded-2xl shadow-sm border border-teal-100 p-5 mb-6">
+          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
             <div className="flex items-center gap-3">
-              <div className="bg-gradient-to-r from-green-600 to-emerald-600 p-3 rounded-xl shadow-md">
-                <Calculator className="text-white" size={28} />
+              <div className="bg-gradient-to-br from-[#0a4a6e] to-[#009999] p-3 rounded-xl shadow-sm">
+                <Calculator className="text-white" size={24} />
               </div>
               <div>
-                <h1 className="text-2xl sm:text-3xl font-bold text-green-900">
+                <h1 className="text-xl sm:text-2xl font-extrabold text-[#0a2e52]">
                   Daily Sales Records
                 </h1>
-                <p className="text-sm text-gray-600 mt-1">
-                  Today: <span className="font-bold text-green-700">{today}</span>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Today: <span dir="ltr" className="font-bold text-[#008b8b]">{formatDateDDMMMYYYY(today)}</span>
                 </p>
               </div>
             </div>
 
-            <div className="flex gap-3 w-full sm:w-auto">
+            <div className="flex gap-2.5 w-full sm:w-auto">
               <button
-                onClick={() => onSetCurrentPage('home')}
-                className="bg-gradient-to-r from-gray-600 to-gray-700 text-white px-6 py-3 rounded-xl font-bold flex items-center gap-2 shadow-lg hover:shadow-xl transition-all"
+                onClick={() => exportToCSV(getFilteredRecords(), clinic?.clinicName)}
+                className="bg-[#009999] hover:bg-[#007f7f] text-white px-4 py-2 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 shadow-xs transition-all w-full sm:w-auto"
               >
-                <Home size={18} /> Home
-              </button>
-              <button
-                onClick={() => exportToCSV(getFilteredRecords())}
-                className="bg-gradient-to-r from-green-600 to-emerald-600 text-white px-6 py-3 rounded-xl font-bold flex items-center gap-2 shadow-lg hover:shadow-xl transition-all"
-              >
-                <Download size={18} /> Export
+                <Download size={16} /> Export CSV
               </button>
             </div>
           </div>
@@ -517,9 +509,9 @@ Type 'DELETE' to confirm:`;
               >
                 {/* Date Header */}
                 <div className="flex justify-between items-center mb-5">
-                  <h3 className="text-2xl font-bold text-green-700 flex items-center gap-2">
-                    <Calendar size={24} className="text-green-600" />
-                    {daily.date}
+                  <h3 dir="ltr" className="text-2xl font-bold text-[#0a2e52] flex items-center gap-2">
+                    <Calendar size={22} className="text-[#009999]" />
+                    {formatDateDDMMMYYYY(daily.date)}
                   </h3>
                   <div className="text-right">
                     <p className="text-sm text-gray-600">Records</p>

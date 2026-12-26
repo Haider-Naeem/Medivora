@@ -1,4 +1,5 @@
 // src/utils/calculations.js
+import { showCustomAlert, showToast } from '../context/DialogContext';
 
 export const calculateMedicineTotal = (medicine) => {
   const qty = medicine.quantity ?? 0;
@@ -68,9 +69,9 @@ export const calculateOverallTotals = (records) => {
 /* ------------------------------------------------------------------ */
 /*  EXPORT PATIENT RECORDS TO CSV                                     */
 /* ------------------------------------------------------------------ */
-export const exportToCSV = (records) => {
+export const exportToCSV = (records, clinicName = 'Medivora Clinic') => {
   if (!records || records.length === 0) {
-    alert('No records to export!');
+    showCustomAlert('No records to export!', 'Nothing to Export', 'warning');
     return;
   }
 
@@ -141,15 +142,16 @@ export const exportToCSV = (records) => {
   rows.push(`,,,,,,,,,,,,Total Profit,,Rs. ${overall.totalProfit.toFixed(2)}`);
 
   // ---- Branding & Final CSV ----
+  const brandTitle = (clinicName || 'Medivora Clinic').toUpperCase();
   const csvContent = [
-    '****** NAEEM MEDICARE ******',
-    'Medical Practice Management System',
+    `****** ${brandTitle} (MEDIVORA) ******`,
+    'Medivora — Care. Track. Heal.',
     `Report Generated: ${new Date().toLocaleString('en-US', { timeZone: 'Asia/Karachi' })}`,
     '',
     header,
     ...rows,
     '',
-    '****** Thank you for using Naeem Medicare ******',
+    '****** Powered by Medivora ******',
   ].join('\n');
 
   // ---- Trigger Download ----
@@ -157,7 +159,7 @@ export const exportToCSV = (records) => {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `Naeem_Medicare_Records_${new Date()
+  link.download = `Medivora_Records_${new Date()
     .toLocaleDateString('en-CA', { timeZone: 'Asia/Karachi' })
     .replace(/-/g, '')}.csv`;
   document.body.appendChild(link);
@@ -165,15 +167,15 @@ export const exportToCSV = (records) => {
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
 
-  alert('Patient records exported successfully!');
+  showToast('Patient records exported successfully!', 'success');
 };
 
 /* ------------------------------------------------------------------ */
 /*  EXPORT INVENTORY TO CSV                                           */
 /* ------------------------------------------------------------------ */
-export const exportInventoryToCSV = (inventory) => {
+export const exportInventoryToCSV = (inventory, clinicName = 'Medivora Clinic') => {
   if (!inventory || inventory.length === 0) {
-    alert('No inventory to export!');
+    showCustomAlert('No inventory to export!', 'Nothing to Export', 'warning');
     return;
   }
 
@@ -202,22 +204,23 @@ export const exportInventoryToCSV = (inventory) => {
     ].join(',');
   });
 
+  const brandTitle = (clinicName || 'Medivora Clinic').toUpperCase();
   const csvContent = [
-    '****** NAEEM MEDICARE ******',
+    `****** ${brandTitle} (MEDIVORA) ******`,
     'Medicine Inventory Report',
     `Report Generated: ${new Date().toLocaleString('en-US', { timeZone: 'Asia/Karachi' })}`,
     '',
     header,
     ...rows,
     '',
-    '****** Thank you for using Naeem Medicare ******',
+    '****** Powered by Medivora ******',
   ].join('\n');
 
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `Naeem_Medicare_Inventory_${new Date()
+  link.download = `Medivora_Inventory_${new Date()
     .toLocaleDateString('en-CA', { timeZone: 'Asia/Karachi' })
     .replace(/-/g, '')}.csv`;
   document.body.appendChild(link);
@@ -225,5 +228,5 @@ export const exportInventoryToCSV = (inventory) => {
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
 
-  alert('Inventory exported successfully!');
+  showToast('Inventory exported successfully!', 'success');
 };

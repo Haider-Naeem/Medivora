@@ -3,6 +3,9 @@ import React, { useRef, useState } from 'react';
 import { Printer, Image as ImageIcon, FileText, X } from 'lucide-react';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
+import { useAuth } from '../context/AuthContext';
+import { showCustomAlert } from '../context/DialogContext';
+import { formatDateDDMMMYYYY } from '../utils/dateUtils';
 
 // ── Clean Medicine Name (strip embedded types and parentheses) ───────────────
 export const cleanMedicineNameOnly = (rawName) => {
@@ -58,49 +61,15 @@ export function PrintStyles() {
   );
 }
 
-// ── Format Date strictly as DD-MM-YYYY (Left to Right) ─────────────────────────
+// ── Format Date strictly as Left-to-Right DD-MMM-YYYY (e.g. 26-Dec-2026) ────
 export const formatDDMMYYYY = (rawDate) => {
   if (!rawDate) {
-    const now = new Date();
-    const d = String(now.getDate()).padStart(2, '0');
-    const m = String(now.getMonth() + 1).padStart(2, '0');
-    const y = now.getFullYear();
-    return `${d}-${m}-${y}`;
+    return formatDateDDMMMYYYY(new Date());
   }
-
-  const str = String(rawDate).trim();
-
-  // If already DD-MM-YYYY (e.g. 16-10-2026)
-  if (/^\d{2}-\d{2}-\d{4}$/.test(str)) {
-    return str;
-  }
-
-  // If YYYY-MM-DD (e.g. 2026-10-16 or 2026-10-16T...)
-  if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
-    const parts = str.split('T')[0].split('-');
-    if (parts.length === 3) {
-      return `${parts[2]}-${parts[1]}-${parts[0]}`;
-    }
-  }
-
-  // If DD/MM/YYYY
-  if (/^\d{2}\/\d{2}\/\d{4}$/.test(str)) {
-    return str.replace(/\//g, '-');
-  }
-
-  // Parse via Date object
-  const parsed = new Date(str);
-  if (!isNaN(parsed.getTime())) {
-    const d = String(parsed.getDate()).padStart(2, '0');
-    const m = String(parsed.getMonth() + 1).padStart(2, '0');
-    const y = parsed.getFullYear();
-    return `${d}-${m}-${y}`;
-  }
-
-  return str;
+  return formatDateDDMMMYYYY(rawDate);
 };
 
-// ── 80mm Thermal Receipt Component ───────────────────────────────────────────
+// ── 80mm Thermal Receipt Component (Dynamic per Clinic & Active Doctor) ──────
 export function Receipt({
   patientName,
   patientPhone,
@@ -108,10 +77,22 @@ export function Receipt({
   items = [],
   doctorFee = 0,
   billDiscount = 0,
-  doctorName = 'Dr. Huzaifa Naeem',
-  pmdcNo = '947956-01-M',
+  doctorName,
+  pmdcNo,
+  clinicName,
+  clinicAddress,
+  clinicPhone,
+  receiptFooter,
   receiptRef,
 }) {
+  const { clinic, activeDoctor } = useAuth();
+  const resolvedClinicName = (clinicName || clinic?.clinicName || 'MEDIVORA CLINIC').toUpperCase();
+  const resolvedAddress = clinicAddress !== undefined ? clinicAddress : (clinic?.address || '');
+  const resolvedPhone = clinicPhone !== undefined ? clinicPhone : (clinic?.phone || '');
+  const resolvedDoctorName = doctorName || activeDoctor?.name || clinic?.doctorName || 'Doctor';
+  const resolvedLicenseNo = pmdcNo !== undefined ? pmdcNo : (activeDoctor?.licenseNo || clinic?.licenseNumber || '');
+  const resolvedFooter = receiptFooter || clinic?.receiptFooter || 'Have a Nice Day';
+
   const itemsSubtotal = items.reduce((sum, item) => sum + (parseFloat(item.total) || 0), 0);
   const generalDiscount = parseFloat(billDiscount) || 0;
   const drFee = parseFloat(doctorFee) || 0;
@@ -143,35 +124,36 @@ export function Receipt({
           style={{
             fontSize: '20px',
             fontWeight: '900',
-            lineHeight: 1.1,
-            letterSpacing: '5px',
+            lineHeight: 1.15,
+            letterSpacing: '2.5px',
             textTransform: 'uppercase',
             color: '#000',
             margin: '0',
             padding: '0',
           }}
         >
-          NAEEM MEDICARE
+          {resolvedClinicName}
         </div>
-        <div
-          style={{
-            fontSize: '12px',
-            fontWeight: '900',
-            lineHeight: 1.35,
-            letterSpacing: '0.9px',
-            marginTop: '1mm',
-            color: '#000',
-          }}
-        >
-          Street 10 Near Fazal Din Dairy Farm
-          <br />
-          Shahzad Sofa center, Noor e wali
-          <br />
-          Rahim Yar Khan
-        </div>
-        <div style={{ fontSize: '13px', fontWeight: '900', letterSpacing: '1px', marginTop: '1mm', color: '#000' }}>
-          Ph: 03056802371
-        </div>
+        {resolvedAddress && (
+          <div
+            style={{
+              fontSize: '12px',
+              fontWeight: '900',
+              lineHeight: 1.35,
+              letterSpacing: '0.6px',
+              marginTop: '1mm',
+              color: '#000',
+              whiteSpace: 'pre-line',
+            }}
+          >
+            {resolvedAddress}
+          </div>
+        )}
+        {resolvedPhone && (
+          <div style={{ fontSize: '13px', fontWeight: '900', letterSpacing: '1px', marginTop: '1mm', color: '#000' }}>
+            Ph: {resolvedPhone}
+          </div>
+        )}
       </div>
 
       {/* Divider */}
@@ -179,8 +161,8 @@ export function Receipt({
 
       {/* Doctor Info */}
       <div style={{ fontSize: '15px', fontWeight: '900', lineHeight: 1.45, color: '#000' }}>
-        <div>DR. Name : {doctorName}</div>
-        <div>PMDC NO: {pmdcNo}</div>
+        <div>DR. Name : {resolvedDoctorName}</div>
+        {resolvedLicenseNo && <div>LICENSE / PMDC: {resolvedLicenseNo}</div>}
       </div>
 
       {/* Divider */}
@@ -302,7 +284,10 @@ export function Receipt({
 
       {/* Footer */}
       <div style={{ textAlign: 'center', fontSize: '12px', fontWeight: '900', color: '#000', marginTop: '2mm' }}>
-        Have a Nice Day ⭐.
+        {resolvedFooter}
+      </div>
+      <div style={{ textAlign: 'center', fontSize: '10px', fontWeight: '700', color: '#333', marginTop: '1mm' }}>
+        Powered by Medivora
       </div>
     </div>
   );
@@ -318,8 +303,8 @@ export default function ReceiptModal({
   items = [],
   doctorFee = 0,
   billDiscount = 0,
-  doctorName = 'Dr. Huzaifa Naeem',
-  pmdcNo = '947956-01-M',
+  doctorName,
+  pmdcNo,
 }) {
   const receiptRef = useRef(null);
   const [isExporting, setIsExporting] = useState(false);
@@ -350,7 +335,7 @@ export default function ReceiptModal({
       link.click();
     } catch (e) {
       console.error(e);
-      alert('Failed to save image: ' + e.message);
+      showCustomAlert('Failed to save image: ' + e.message, 'Export Error', 'error');
     } finally {
       setIsExporting(false);
     }
@@ -381,7 +366,7 @@ export default function ReceiptModal({
       pdf.save(`Bill_${safeName}_${Date.now()}.pdf`);
     } catch (e) {
       console.error(e);
-      alert('Failed to save PDF: ' + e.message);
+      showCustomAlert('Failed to save PDF: ' + e.message, 'Export Error', 'error');
     } finally {
       setIsExporting(false);
     }
@@ -400,8 +385,8 @@ export default function ReceiptModal({
         {/* Modal Header */}
         <div className="flex justify-between items-center pb-3 mb-3 border-b">
           <div className="flex items-center gap-2">
-            <Printer size={20} className="text-indigo-600" />
-            <h3 className="text-base sm:text-lg font-bold text-gray-800">
+            <Printer size={20} className="text-[#009999]" />
+            <h3 className="text-base sm:text-lg font-bold text-[#0a2e52]">
               80mm Thermal Bill Preview
             </h3>
           </div>
@@ -429,7 +414,7 @@ export default function ReceiptModal({
         <div className="mt-4 pt-3 border-t space-y-2">
           <button
             onClick={handlePrint}
-            className="w-full bg-gradient-to-r from-green-600 to-emerald-600 hover:from-green-700 hover:to-emerald-700 text-white py-2.5 rounded-xl font-bold text-sm sm:text-base flex items-center justify-center gap-2 shadow-md transition-all active:scale-95"
+            className="w-full bg-gradient-to-r from-[#0a4a6e] to-[#009999] hover:from-[#073049] hover:to-[#007f7f] text-white py-2.5 rounded-xl font-bold text-sm sm:text-base flex items-center justify-center gap-2 shadow-md transition-all active:scale-95"
           >
             <Printer size={18} /> Print Thermal Bill (80mm)
           </button>
@@ -438,14 +423,14 @@ export default function ReceiptModal({
             <button
               onClick={handleSaveImage}
               disabled={isExporting}
-              className="bg-blue-600 hover:bg-blue-700 text-white py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all disabled:opacity-50"
+              className="bg-[#0a4a6e] hover:bg-[#073049] text-white py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all disabled:opacity-50"
             >
               <ImageIcon size={15} /> Save Image
             </button>
             <button
               onClick={handleSavePDF}
               disabled={isExporting}
-              className="bg-rose-600 hover:bg-rose-700 text-white py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all disabled:opacity-50"
+              className="bg-[#009999] hover:bg-[#007f7f] text-white py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all disabled:opacity-50"
             >
               <FileText size={15} /> Save PDF
             </button>

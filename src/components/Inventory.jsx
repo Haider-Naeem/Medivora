@@ -3,12 +3,15 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Plus, Trash2, Download, Package, Edit2, X, Search, Home,
   ArrowUpDown, MapPin, Camera, Calendar, AlertTriangle,
-  ChevronDown, ChevronUp, Layers,
+  ChevronDown, ChevronUp, Layers, Lock,
 } from 'lucide-react';
 import {
-  collection, doc, setDoc, addDoc, getDocs, deleteDoc, onSnapshot,
-} from 'firebase/firestore';
-import { db } from '../utils/firebase';
+  setDoc, addDoc, getDocs, deleteDoc, clinicCollection, clinicDoc,
+} from '../utils/firebase';
+import { useAuth } from '../context/AuthContext';
+import { useDialog } from '../context/DialogContext';
+import { isFeatureAllowedForClinic } from '../utils/pricing';
+import { trackClinicUsage } from '../utils/usageTracker';
 import MedicineScannerModal from './MedicineScannerModal';
 import {
   normalizeBatches,
@@ -27,14 +30,14 @@ import {
 const SummaryCard = ({ title, value, icon, bgColor, onClick, active }) => (
   <div
     onClick={onClick}
-    className={`${bgColor} rounded-lg p-5 shadow-md transition ${
-      onClick ? 'cursor-pointer hover:shadow-lg' : ''
-    } ${active ? 'ring-2 ring-purple-600' : ''}`}
+    className={`${bgColor} rounded-2xl p-5 shadow-sm border border-teal-100/80 transition ${
+      onClick ? 'cursor-pointer hover:shadow-md' : ''
+    } ${active ? 'ring-2 ring-[#009999]' : ''}`}
   >
     <div className="flex items-center justify-between">
       <div>
-        <p className="text-sm font-medium text-gray-600 mb-1">{title}</p>
-        <p className="text-2xl font-bold text-gray-900">{value}</p>
+        <p className="text-xs font-bold text-slate-600 uppercase tracking-wider mb-1">{title}</p>
+        <p className="text-2xl font-extrabold text-[#0a2e52]">{value}</p>
       </div>
       <div className="text-3xl">{icon}</div>
     </div>
@@ -61,8 +64,23 @@ export default function Inventory({
   inventory: propInventory,
   setInventory: setPropInventory,
   setCurrentPage,
-  clearAllData,
 }) {
+  const { clinicId, clinic } = useAuth();
+  const { showAlert, showConfirm, toast } = useDialog();
+  const hasAiScanner = isFeatureAllowedForClinic(clinic, 'aiScanner');
+
+  const handleOpenScanner = () => {
+    if (!hasAiScanner) {
+      showAlert({
+        title: 'AI Camera Scanner Add-On (Rs. 500/mo)',
+        message:
+          'Real-time AI Camera Medicine Scanning is an optional add-on module (Rs. 500 / month).\n\nContact your Medivora administrator to enable AI Scanner for your clinic—it unlocks immediately once approved!',
+        type: 'info',
+      });
+      return;
+    }
+    setShowScanner(true);
+  };
   // -------------------------------------------------------------
   // UI state
   // -------------------------------------------------------------
@@ -132,16 +150,7 @@ export default function Inventory({
     );
   }, [editingMedicine, newMedicine.name, newMedicine.strength, newMedicine.type, propInventory]);
 
-  // -------------------------------------------------------------
-  // REAL-TIME FIRESTORE SYNC
-  // -------------------------------------------------------------
-  useEffect(() => {
-    const unsub = onSnapshot(collection(db, 'medicines'), (snap) => {
-      const data = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      setPropInventory(data);
-    });
-    return () => unsub();
-  }, [setPropInventory]);
+  // Inventory is synced in real time by App.jsx scoped to clinics/{clinicId}/medicines
 
   // -------------------------------------------------------------
   // HELPERS – totals & CSV
@@ -249,7 +258,11 @@ export default function Inventory({
   // -------------------------------------------------------------
   const saveMedicineToInventory = async () => {
     if (!newMedicine.name.trim() || !newMedicine.strength.trim()) {
-      alert('Medicine name and strength are required.');
+      await showAlert({
+        title: 'Missing Required Fields',
+        message: 'Medicine name and strength are required.',
+        type: 'warning',
+      });
       return;
     }
 
@@ -313,13 +326,15 @@ export default function Inventory({
               };
 
         await setDoc(
-          doc(db, 'medicines', editingMedicine.id),
+          clinicDoc(clinicId, 'medicines', editingMedicine.id),
           {
             ...baseObj,
             ...summary,
           },
           { merge: true }
         );
+        trackClinicUsage(clinicId, { writes: 1 });
+        toast('Medicine details updated!', 'success');
       } else if (matchedExistingMedicine) {
         // Medicine already exists -> Add as a new batch (or merge if same batch/expiry/price)
         const addedUnits =
@@ -327,7 +342,11 @@ export default function Inventory({
           (parseInt(newMedicine.initialLooseUnits, 10) || 0);
 
         if (addedUnits <= 0) {
-          alert('Please enter at least 1 pack or loose unit to add a new batch to this existing medicine.');
+          await showAlert({
+            title: 'Enter Quantity',
+            message: 'Please enter at least 1 pack or loose unit to add a new batch to this existing medicine.',
+            type: 'warning',
+          });
           return;
         }
 
@@ -351,7 +370,7 @@ export default function Inventory({
         const summary = computeMedicineSummaryFromBatches(mergedMeta, updatedBatches);
 
         await setDoc(
-          doc(db, 'medicines', matchedExistingMedicine.id),
+          clinicDoc(clinicId, 'medicines', matchedExistingMedicine.id),
           {
             salt: mergedMeta.salt,
             shelf: mergedMeta.shelf,
@@ -360,6 +379,8 @@ export default function Inventory({
           },
           { merge: true }
         );
+        trackClinicUsage(clinicId, { writes: 1 });
+        toast('New batch added to existing medicine!', 'success');
       } else {
         // Brand-new medicine
         const totalUnits =
@@ -381,11 +402,13 @@ export default function Inventory({
 
         const summary = computeMedicineSummaryFromBatches(baseObj, initialBatches);
 
-        await addDoc(collection(db, 'medicines'), {
+        await addDoc(clinicCollection(clinicId, 'medicines'), {
           ...baseObj,
           ...summary,
           createdAt: new Date().toISOString(),
         });
+        trackClinicUsage(clinicId, { writes: 1 });
+        toast('Medicine saved to inventory!', 'success');
       }
 
       setNewMedicine(EMPTY_MEDICINE);
@@ -394,7 +417,7 @@ export default function Inventory({
       setShowAddMedicine(false);
     } catch (e) {
       console.error(e);
-      alert('Failed to save: ' + e.message);
+      showAlert({ title: 'Save Failed', message: e.message, type: 'error' });
     }
   };
 
@@ -482,53 +505,62 @@ export default function Inventory({
 
       const summary = computeMedicineSummaryFromBatches(selectedMed, batches);
 
-      await setDoc(doc(db, 'medicines', selectedMed.id), summary, { merge: true });
+      await setDoc(clinicDoc(clinicId, 'medicines', selectedMed.id), summary, { merge: true });
+      trackClinicUsage(clinicId, { writes: 1 });
+      toast('Stock adjusted successfully!', 'success');
       setShowAdjustModal(false);
       setSelectedMed(null);
       setPacksDelta('');
       setLooseDelta('');
     } catch (e) {
       console.error(e);
-      alert('Failed to update stock.');
+      showAlert({ title: 'Update Failed', message: 'Failed to update stock.', type: 'error' });
     }
   };
 
   // Delete an individual batch from a medicine
   const deleteSingleBatch = async (med, batchId) => {
-    if (!window.confirm('Remove this batch from stock?')) return;
+    const ok = await showConfirm({
+      title: 'Remove Batch?',
+      message: 'Remove this batch from stock?',
+      confirmText: 'Remove',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       const remaining = normalizeBatches(med).filter((b) => b.batchId !== batchId);
       const summary = computeMedicineSummaryFromBatches(med, remaining);
-      await setDoc(doc(db, 'medicines', med.id), summary, { merge: true });
+      await setDoc(clinicDoc(clinicId, 'medicines', med.id), summary, { merge: true });
+      toast('Batch removed.', 'info');
     } catch (e) {
       console.error(e);
-      alert('Failed to remove batch.');
+      showAlert({ title: 'Remove Failed', message: 'Failed to remove batch.', type: 'error' });
     }
   };
 
   // -------------------------------------------------------------
-  // CLEAR INVENTORY ONLY (Hard deletes ONLY `medicines` in Firestore)
+  // CLEAR INVENTORY ONLY (Hard deletes ONLY `medicines` for this clinic)
   // Does NOT touch patientRecords, sales, insurance, or bills.
   // -------------------------------------------------------------
   const clearInventoryOnly = async () => {
-    if (
-      !window.confirm(
-        'Are you sure you want to permanently delete ALL medicines from the database?\n\n' +
-          'This will ONLY clear Inventory.\n' +
-          'Your Patient Records, Sales, Daily Records, Insurance, and Bills will NOT be affected.'
-      )
-    ) {
-      return;
-    }
+    const ok = await showConfirm({
+      title: 'Clear All Clinic Inventory?',
+      message:
+        'Are you sure you want to permanently delete ALL medicines from this clinic?\n\n' +
+        'Your Patient Records, Sales, Daily Records, Insurance, and Bills will NOT be affected.',
+      confirmText: 'Clear Inventory',
+      danger: true,
+    });
+    if (!ok) return;
 
     try {
-      const snap = await getDocs(collection(db, 'medicines'));
+      const snap = await getDocs(clinicCollection(clinicId, 'medicines'));
       await Promise.all(snap.docs.map((d) => deleteDoc(d.ref)));
       setPropInventory([]);
-      alert('All inventory deleted cleanly from database! Patient records, sales, and bills were not affected.');
+      toast('All clinic inventory cleared cleanly!', 'success');
     } catch (e) {
       console.error('Error clearing inventory:', e);
-      alert('Failed to clear inventory: ' + e.message);
+      showAlert({ title: 'Error', message: 'Failed to clear inventory: ' + e.message, type: 'error' });
     }
   };
 
@@ -536,16 +568,23 @@ export default function Inventory({
   // DELETE (SOFT DELETE)
   // -------------------------------------------------------------
   const deleteMedicine = async (id) => {
-    if (!window.confirm('Are you sure you want to delete this medicine? It will be removed from inventory but kept in past patient records.')) return;
+    const ok = await showConfirm({
+      title: 'Delete Medicine?',
+      message: 'This medicine will be removed from inventory but kept in past patient records.',
+      confirmText: 'Delete',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await setDoc(
-        doc(db, 'medicines', id),
+        clinicDoc(clinicId, 'medicines', id),
         { isDeleted: true, deletedAt: new Date().toISOString() },
         { merge: true }
       );
+      toast('Medicine deleted from inventory.', 'info');
     } catch (e) {
       console.error(e);
-      alert('Failed to delete.');
+      showAlert({ title: 'Delete Failed', message: 'Failed to delete medicine.', type: 'error' });
     }
   };
 
@@ -634,34 +673,32 @@ export default function Inventory({
   // RENDER
   // -------------------------------------------------------------
   return (
-    <div className="min-h-screen bg-gradient-to-br from-purple-50 to-pink-100 p-2 sm:p-4">
-      <div className="w-full bg-white rounded-lg shadow-lg p-4 sm:p-6">
+    <div className="p-3 sm:p-5 lg:p-6">
+      <div className="w-full bg-white rounded-2xl shadow-sm border border-teal-100 p-4 sm:p-6">
 
         {/* ---------- HEADER ---------- */}
-        <div className="flex flex-col sm:flex-row justify-between items-center mb-6">
-          <div className="flex items-center gap-3 mb-4 sm:mb-0">
-            <Package className="text-purple-600" size={28} />
-            <h1 className="text-3xl font-bold text-purple-900">Medicine Inventory</h1>
+        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 mb-6">
+          <div className="flex items-center gap-3">
+            <div className="p-2.5 rounded-xl bg-gradient-to-br from-[#0a4a6e] to-[#009999] text-white shadow-sm">
+              <Package size={24} />
+            </div>
+            <div>
+              <h1 className="text-xl sm:text-2xl font-extrabold text-[#0a2e52]">Medicine Inventory</h1>
+            </div>
           </div>
           <div className="flex flex-wrap gap-2">
             <button
-              onClick={() => setCurrentPage('home')}
-              className="bg-gray-600 text-white px-4 py-2 rounded-md hover:bg-gray-700 flex items-center gap-2"
-            >
-              <Home size={18} /> Home
-            </button>
-            <button
               onClick={() => exportInventoryToCSV(propInventory)}
-              className="bg-green-600 text-white px-4 py-2 rounded-md hover:bg-green-700 flex items-center gap-2"
+              className="bg-[#009999] text-white px-4 py-2 rounded-xl hover:bg-[#007f7f] flex items-center gap-2 text-xs sm:text-sm font-bold shadow-xs"
             >
-              <Download size={18} /> Export
+              <Download size={16} /> Export CSV
             </button>
             <button
               onClick={clearInventoryOnly}
-              className="bg-red-600 text-white px-4 py-2 rounded-md hover:bg-red-700 flex items-center gap-2"
+              className="bg-rose-600 text-white px-4 py-2 rounded-xl hover:bg-rose-700 flex items-center gap-2 text-xs sm:text-sm font-bold shadow-xs"
               title="Permanently delete all medicines from inventory only (sales & records untouched)"
             >
-              <Trash2 size={18} /> Clear Inventory Only
+              <Trash2 size={16} /> Clear Inventory Only
             </button>
           </div>
         </div>
@@ -671,20 +708,20 @@ export default function Inventory({
           <SummaryCard
             title="Total Purchase Cost"
             value={`Rs. ${totalPurchase.toFixed(2)}`}
-            icon={<Package className="text-purple-600" />}
-            bgColor="bg-purple-100"
+            icon={<Package className="text-[#0a4a6e]" />}
+            bgColor="bg-sky-50/70"
           />
           <SummaryCard
             title="Total Retail Value"
             value={`Rs. ${totalRetail.toFixed(2)}`}
-            icon={<Download className="text-green-600" />}
-            bgColor="bg-green-100"
+            icon={<Download className="text-[#009999]" />}
+            bgColor="bg-teal-50/80"
           />
           <SummaryCard
             title="Expired Medicines"
             value={expiredCount}
-            icon={<AlertTriangle className="text-red-600" />}
-            bgColor="bg-red-100"
+            icon={<AlertTriangle className="text-rose-600" />}
+            bgColor="bg-rose-50"
             onClick={() => setExpiryFilter(expiryFilter === 'expired' ? 'all' : 'expired')}
             active={expiryFilter === 'expired'}
           />
@@ -692,7 +729,7 @@ export default function Inventory({
             title="Expiring Soon (≤90d)"
             value={expiringSoonCount}
             icon={<Calendar className="text-amber-600" />}
-            bgColor="bg-amber-100"
+            bgColor="bg-amber-50"
             onClick={() => setExpiryFilter(expiryFilter === 'expiring_soon' ? 'all' : 'expiring_soon')}
             active={expiryFilter === 'expiring_soon'}
           />
@@ -701,13 +738,13 @@ export default function Inventory({
         {/* ---------- SEARCH ---------- */}
         <div className="mb-4">
           <div className="relative">
-            <Search className="absolute left-3 top-3 text-gray-400" size={20} />
+            <Search className="absolute left-3.5 top-3 text-slate-400" size={19} />
             <input
               type="text"
               placeholder="Search medicines, salt, shelf, or batch no..."
               value={inventorySearch}
               onChange={(e) => setInventorySearch(e.target.value)}
-              className="w-full pl-10 pr-4 py-3 border-2 border-purple-300 rounded-lg focus:ring-2 focus:ring-purple-500"
+              className="w-full pl-10 pr-4 py-2.5 border-2 border-teal-200 rounded-xl focus:ring-2 focus:ring-[#009999] focus:border-[#009999] outline-none text-sm"
             />
           </div>
         </div>
@@ -724,18 +761,23 @@ export default function Inventory({
                   setNewMedicine(EMPTY_MEDICINE);
                 }
               }}
-              className="bg-purple-600 text-white px-5 py-2.5 rounded-md hover:bg-purple-700 flex items-center gap-2 font-semibold shadow-sm"
+              className="bg-[#0a4a6e] text-white px-5 py-2.5 rounded-xl hover:bg-[#073049] flex items-center gap-2 text-sm font-bold shadow-sm"
             >
-              {showAddMedicine ? <X size={19} /> : <Plus size={19} />}
+              {showAddMedicine ? <X size={18} /> : <Plus size={18} />}
               {showAddMedicine ? 'Cancel' : 'Add Medicine'}
             </button>
 
             <button
-              onClick={() => setShowScanner(true)}
-              className="bg-gradient-to-r from-indigo-600 to-purple-600 text-white px-5 py-2.5 rounded-md hover:from-indigo-700 hover:to-purple-700 flex items-center gap-2 font-semibold shadow-sm"
+              onClick={handleOpenScanner}
+              className={`px-5 py-2.5 rounded-xl flex items-center gap-2 text-sm font-bold shadow-sm transition ${
+                hasAiScanner
+                  ? 'bg-gradient-to-r from-[#009999] to-[#0891b2] text-white hover:from-[#007f7f] hover:to-[#0e7490]'
+                  : 'bg-slate-200 text-slate-600 hover:bg-slate-300'
+              }`}
             >
-              <Camera size={19} />
-              Scan Medicine (Camera)
+              {hasAiScanner ? <Camera size={18} /> : <Lock size={16} />}
+              Scan Medicine (AI Camera)
+              {!hasAiScanner && <span className="text-[11px] bg-white/80 text-slate-700 px-1.5 py-0.5 rounded-md">Rs.500/mo</span>}
             </button>
           </div>
 
@@ -751,10 +793,10 @@ export default function Inventory({
                 key={f.key}
                 type="button"
                 onClick={() => setExpiryFilter(f.key)}
-                className={`px-3 py-1.5 rounded-full text-xs font-semibold transition ${
+                className={`px-3 py-1.5 rounded-full text-xs font-bold transition ${
                   expiryFilter === f.key
-                    ? 'bg-purple-600 text-white shadow-sm'
-                    : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                    ? 'bg-[#009999] text-white shadow-sm'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                 }`}
               >
                 {f.label}
@@ -765,9 +807,9 @@ export default function Inventory({
 
         {/* ---------- ADD / EDIT FORM ---------- */}
         {showAddMedicine && (
-          <div className="bg-purple-50 border-2 border-purple-200 rounded-lg p-6 mb-6">
+          <div className="bg-[#f3fafb] border-2 border-teal-200 rounded-2xl p-5 sm:p-6 mb-6">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-              <h3 className="font-semibold text-lg text-purple-900">
+              <h3 className="font-extrabold text-lg text-[#0a2e52]">
                 {editingMedicine
                   ? 'Edit Medicine Details'
                   : matchedExistingMedicine
@@ -777,19 +819,19 @@ export default function Inventory({
               {!editingMedicine && (
                 <button
                   type="button"
-                  onClick={() => setShowScanner(true)}
-                  className="text-xs bg-indigo-100 hover:bg-indigo-200 text-indigo-800 font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5"
+                  onClick={handleOpenScanner}
+                  className="text-xs bg-teal-100 hover:bg-teal-200 text-[#073049] font-bold px-3 py-1.5 rounded-lg flex items-center gap-1.5"
                 >
-                  <Camera size={14} /> Scan Front & Back
+                  {hasAiScanner ? <Camera size={14} /> : <Lock size={13} />} AI Camera Scan
                 </button>
               )}
             </div>
 
             {/* Duplicate / Multi-Batch Notice */}
             {matchedExistingMedicine && !editingMedicine && (
-              <div className="mb-4 p-3.5 bg-indigo-50 border-2 border-indigo-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm text-indigo-900">
+              <div className="mb-4 p-3.5 bg-teal-50 border-2 border-teal-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm text-[#073049]">
                 <div className="flex items-start gap-2">
-                  <Layers size={18} className="text-indigo-600 shrink-0 mt-0.5" />
+                  <Layers size={18} className="text-[#009999] shrink-0 mt-0.5" />
                   <div>
                     <span className="font-bold">Existing medicine detected:</span>{' '}
                     {matchedExistingMedicine.name} {matchedExistingMedicine.strength} currently has{' '}
@@ -1049,10 +1091,10 @@ export default function Inventory({
         )}
 
         {/* ---------- TABLE (ALL HEADERS & DATA CENTER-ALIGNED) ---------- */}
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto rounded-xl border border-teal-100">
           <table className="w-full border-collapse">
             <thead>
-              <tr className="bg-purple-600 text-white">
+              <tr className="bg-gradient-to-r from-[#0a4a6e] via-[#066d80] to-[#009999] text-white">
                 <th className="p-3 text-center cursor-pointer" onClick={() => requestSort('name')}>
                   <div className="inline-flex items-center justify-center gap-1">
                     Medicine {getSortIcon('name')}
@@ -1130,13 +1172,13 @@ export default function Inventory({
                         <div className="font-semibold text-gray-900">{med.name}</div>
                         <div className="text-sm text-gray-600">{med.strength}</div>
                         {med.salt && (
-                          <div className="text-xs text-purple-600 font-medium mt-0.5">{med.salt}</div>
+                          <div className="text-xs text-[#008b8b] font-medium mt-0.5">{med.salt}</div>
                         )}
                       </td>
                       <td className="p-3 text-center">{med.type}</td>
                       <td className="p-3 text-center">
                         {med.shelf ? (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-purple-100 text-purple-800">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-teal-100 text-[#073049]">
                             <MapPin size={12} />
                             {med.shelf}
                           </span>
@@ -1217,7 +1259,7 @@ export default function Inventory({
 
                           <button
                             onClick={() => openAddBatchForMedicine(med)}
-                            className="p-2 bg-purple-500 text-white rounded hover:bg-purple-600"
+                            className="p-2 bg-[#009999] text-white rounded hover:bg-[#007f7f]"
                             title="Add New Batch"
                           >
                             <Plus size={15} />

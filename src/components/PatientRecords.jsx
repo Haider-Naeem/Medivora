@@ -4,12 +4,16 @@ import { Calculator, Home, Download, Search, Trash2, Edit3, X, ChevronDown, Chev
 import MedicineTable from './MedicineTable';
 import AddMedicineForm from './AddMedicineForm';
 import { calculateRecordTotals, exportToCSV } from '../utils/calculations';
-import { doc, deleteDoc, setDoc, getDoc } from "firebase/firestore";
-import { db } from "../utils/firebase";
-import { deductBatchesFEFO, restoreBatchesStock } from '../utils/batchUtils';
+import { deleteDoc, setDoc, getDoc, clinicDoc } from "../utils/firebase";
+import { useAuth } from '../context/AuthContext';
+import { useDialog } from '../context/DialogContext';
 import ReceiptModal, { cleanMedicineNameOnly } from './ReceiptModal';
+import { deductBatchesFEFO, restoreBatchesStock } from '../utils/batchUtils';
+import { formatDateDDMMMYYYY } from '../utils/dateUtils';
 
 export default function PatientRecords({ records, setRecords, inventory, setInventory, setCurrentPage }) {
+  const { clinicId, clinic } = useAuth();
+  const { showAlert, showConfirm, toast } = useDialog();
   const [patientSearch, setPatientSearch] = useState('');
   const [editingRecord, setEditingRecord] = useState(null);
   const [expandedPatients, setExpandedPatients] = useState({});
@@ -34,7 +38,7 @@ export default function PatientRecords({ records, setRecords, inventory, setInve
     const { oldName, newName } = renamingPatient;
     const trimmedNew = (newName || '').trim();
     if (!trimmedNew) {
-      alert('Please enter a valid patient name.');
+      showAlert({ title: 'Invalid Name', message: 'Please enter a valid patient name.', type: 'warning' });
       return;
     }
     if (trimmedNew.toLowerCase() === oldName.trim().toLowerCase()) {
@@ -50,7 +54,7 @@ export default function PatientRecords({ records, setRecords, inventory, setInve
 
       await Promise.all(
         matchingRecords.map(r =>
-          setDoc(doc(db, "patientRecords", r.id), { patientName: trimmedNew }, { merge: true })
+          setDoc(clinicDoc(clinicId, "patientRecords", r.id), { patientName: trimmedNew }, { merge: true })
         )
       );
 
@@ -72,10 +76,10 @@ export default function PatientRecords({ records, setRecords, inventory, setInve
       });
 
       setRenamingPatient(null);
-      alert(`Patient renamed to "${trimmedNew}" successfully!`);
+      toast(`Patient renamed to "${trimmedNew}" successfully!`, 'success');
     } catch (err) {
       console.error("Rename patient error:", err);
-      alert("Failed to rename patient: " + err.message);
+      showAlert({ title: 'Rename Failed', message: "Failed to rename patient: " + err.message, type: 'error' });
     } finally {
       setIsRenaming(false);
     }
@@ -109,10 +113,16 @@ export default function PatientRecords({ records, setRecords, inventory, setInve
   };
 
   const deleteRecord = async (record) => {
-    if (!window.confirm("Delete this record permanently?")) return;
+    const ok = await showConfirm({
+      title: 'Delete Patient Record?',
+      message: 'Delete this record permanently? Dispensed medicine stock will be restored.',
+      confirmText: 'Delete',
+      danger: true,
+    });
+    if (!ok) return;
 
     try {
-      await deleteDoc(doc(db, "patientRecords", record.id));
+      await deleteDoc(clinicDoc(clinicId, "patientRecords", record.id));
 
       // Group sold items by medicineId so multi-batch entries restore cleanly
       const restoreByMed = new Map();
@@ -122,7 +132,7 @@ export default function PatientRecords({ records, setRecords, inventory, setInve
       });
 
       const restorePromises = Array.from(restoreByMed.entries()).map(async ([medicineId, items]) => {
-        const medRef = doc(db, 'medicines', medicineId);
+        const medRef = clinicDoc(clinicId, 'medicines', medicineId);
         const snap = await getDoc(medRef);
         if (!snap.exists()) return;
 
@@ -146,10 +156,10 @@ export default function PatientRecords({ records, setRecords, inventory, setInve
       setInventory(updatedInventory);
       setRecords(records.filter(r => r.id !== record.id));
 
-      alert("Record deleted and stock restored!");
+      toast("Record deleted and stock restored!", 'success');
     } catch (error) {
       console.error(error);
-      alert("Failed: " + error.message);
+      showAlert({ title: 'Delete Failed', message: "Failed: " + error.message, type: 'error' });
     }
   };
 
@@ -196,10 +206,15 @@ export default function PatientRecords({ records, setRecords, inventory, setInve
   };
 
   const saveEdit = async () => {
-    if (!editForm.patientName.trim()) return alert("Patient name is required.");
-    if (!editForm.diagnosis.trim()) return alert("Diagnosis is required.");
-    if (editForm.medicines.length === 0 && parseFloat(editForm.doctorFees) === 0)
-      return alert("Add at least one medicine or doctor fees.");
+    if (!editForm.patientName.trim()) {
+      return showAlert({ title: 'Required', message: "Patient name is required.", type: 'warning' });
+    }
+    if (!editForm.diagnosis.trim()) {
+      return showAlert({ title: 'Required', message: "Diagnosis is required.", type: 'warning' });
+    }
+    if (editForm.medicines.length === 0 && parseFloat(editForm.doctorFees) === 0) {
+      return showAlert({ title: 'Required', message: "Add at least one medicine or doctor fees.", type: 'warning' });
+    }
 
     try {
       const original = editingRecord;
@@ -246,7 +261,7 @@ export default function PatientRecords({ records, setRecords, inventory, setInve
       ]);
 
       const inventoryUpdates = Array.from(changedMedicineIds).map(async (medicineId) => {
-        const medRef = doc(db, 'medicines', medicineId);
+        const medRef = clinicDoc(clinicId, 'medicines', medicineId);
         const snap = await getDoc(medRef);
         if (!snap.exists()) return;
 
@@ -267,16 +282,16 @@ export default function PatientRecords({ records, setRecords, inventory, setInve
       });
 
       await Promise.all(inventoryUpdates);
-      await setDoc(doc(db, "patientRecords", original.id), updatedRecord, { merge: true });
+      await setDoc(clinicDoc(clinicId, "patientRecords", original.id), updatedRecord, { merge: true });
 
       setInventory(inv);
       setRecords(records.map(r => (r.id === original.id ? { ...r, ...updatedRecord } : r)));
 
       setEditingRecord(null);
-      alert("Record updated successfully!");
+      toast("Record updated successfully!", 'success');
     } catch (error) {
       console.error("Edit error:", error);
-      alert("Failed to save: " + error.message);
+      showAlert({ title: 'Save Failed', message: "Failed to save: " + error.message, type: 'error' });
     }
   };
 
@@ -376,27 +391,25 @@ export default function PatientRecords({ records, setRecords, inventory, setInve
 
   return (
     <>
-      <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 px-2 py-3 sm:px-4 sm:py-6 pb-16 sm:pb-20">
+      <div className="p-3 sm:p-5 lg:p-6 pb-16 sm:pb-20">
         <div className="w-full">
-          <div className="bg-white rounded-xl sm:rounded-2xl shadow-lg p-3 sm:p-6 pb-5 sm:pb-6">
+          <div className="bg-white rounded-2xl shadow-sm border border-teal-100 p-4 sm:p-6">
             {/* HEADER */}
-            <div className="flex flex-col sm:flex-row items-center justify-between mb-6">
-              <div className="flex items-center gap-3 mb-4 sm:mb-0">
-                <Calculator className="text-blue-600" size={28} />
-                <h1 className="text-2xl sm:text-3xl font-bold text-blue-900">Patient Records</h1>
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 mb-6">
+              <div className="flex items-center gap-3">
+                <div className="p-2.5 rounded-xl bg-gradient-to-br from-[#0a4a6e] to-[#009999] text-white shadow-sm">
+                  <Calculator size={24} />
+                </div>
+                <div>
+                  <h1 className="text-xl sm:text-2xl font-extrabold text-[#0a2e52]">Patient Records</h1>
+                </div>
               </div>
-              <div className="flex flex-col sm:flex-row gap-2 w-full sm:w-auto">
+              <div className="flex flex-wrap gap-2 w-full sm:w-auto">
                 <button
-                  onClick={() => setCurrentPage('home')}
-                  className="bg-gray-600 text-white px-4 py-2 rounded-md hover:bg-gray-700 flex items-center gap-2 w-full sm:w-auto"
+                  onClick={() => exportToCSV(records, clinic?.clinicName)}
+                  className="bg-[#009999] text-white px-4 py-2 rounded-xl hover:bg-[#007f7f] flex items-center justify-center gap-2 text-xs sm:text-sm font-bold shadow-xs w-full sm:w-auto"
                 >
-                  <Home size={18} /> Home
-                </button>
-                <button
-                  onClick={() => exportToCSV(records)}
-                  className="bg-green-600 text-white px-4 py-2 rounded-md hover:bg-green-700 flex items-center gap-2 w-full sm:w-auto"
-                >
-                  <Download size={18} /> Export Records
+                  <Download size={16} /> Export Records
                 </button>
               </div>
             </div>
@@ -535,7 +548,7 @@ export default function PatientRecords({ records, setRecords, inventory, setInve
                                             {record.visitLabel}
                                           </span>
                                         </div>
-                                        <span className="text-sm text-gray-500">({record.date})</span>
+                                        <span dir="ltr" className="text-sm text-gray-500">({formatDateDDMMMYYYY(record.date)})</span>
                                         {record.diagnosis && (
                                           <div className="flex items-center gap-1">
                                             <Stethoscope size={14} className="text-gray-400" />

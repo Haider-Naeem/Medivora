@@ -8,9 +8,10 @@ import {
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
 import {
-  collection, addDoc, getDocs, deleteDoc, doc, query, orderBy, limit
-} from 'firebase/firestore';
-import { db } from '../utils/firebase';
+  addDoc, getDocs, deleteDoc, query, orderBy, limit, clinicCollection, clinicDoc
+} from '../utils/firebase';
+import { useAuth } from '../context/AuthContext';
+import { useDialog } from '../context/DialogContext';
 import { Receipt, PrintStyles, cleanMedicineNameOnly } from './ReceiptModal';
 
 // ── Clean Medicine Name and Extract Short Type ──────────────────────────────
@@ -55,6 +56,8 @@ const cleanMedicineNameAndType = (rawName, rawType) => {
 
 // ── Main Billing Component ────────────────────────────────────────────────────
 export default function Billing({ setCurrentPage, records = [], inventory = [] }) {
+  const { clinicId } = useAuth();
+  const { showAlert, showConfirm, toast } = useDialog();
   // Patient state - EMPTY BY DEFAULT
   const [patientName, setPatientName] = useState('');
   const [patientPhone, setPatientPhone] = useState('');
@@ -88,12 +91,13 @@ export default function Billing({ setCurrentPage, records = [], inventory = [] }
   const receiptRef = useRef(null);
   const patientInputRef = useRef(null);
 
-  // ── Fetch saved bills from Firestore on mount ──
+  // ── Fetch saved bills from Firestore on mount (scoped to clinicId) ──
   useEffect(() => {
+    if (!clinicId) return;
     const fetchSavedBills = async () => {
       try {
         const snap = await getDocs(
-          query(collection(db, 'posBills'), orderBy('createdAt', 'desc'), limit(100))
+          query(clinicCollection(clinicId, 'posBills'), orderBy('createdAt', 'desc'), limit(100))
         );
         setSavedBills(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
       } catch (err) {
@@ -101,7 +105,7 @@ export default function Billing({ setCurrentPage, records = [], inventory = [] }
       }
     };
     fetchSavedBills();
-  }, []);
+  }, [clinicId]);
 
   // ── Patient suggestions from existing patient records ──
   const patientSuggestions = useMemo(() => {
@@ -329,7 +333,7 @@ export default function Billing({ setCurrentPage, records = [], inventory = [] }
   // ── Print ──
   const handlePrint = () => {
     if (billingItems.length === 0 && !(parseFloat(doctorFee) > 0)) {
-      return alert('Add at least one item or doctor fee before printing.');
+      return showAlert({ title: 'Empty Bill', message: 'Add at least one item or doctor fee before printing.', type: 'warning' });
     }
     window.print();
   };
@@ -337,7 +341,7 @@ export default function Billing({ setCurrentPage, records = [], inventory = [] }
   // ── Save as Image (PNG) ──
   const handleSaveAsImage = async () => {
     if (billingItems.length === 0 && !(parseFloat(doctorFee) > 0)) {
-      return alert('Add at least one item or doctor fee first.');
+      return showAlert({ title: 'Empty Bill', message: 'Add at least one item or doctor fee first.', type: 'warning' });
     }
     const element = receiptRef.current;
     if (!element) return;
@@ -358,7 +362,7 @@ export default function Billing({ setCurrentPage, records = [], inventory = [] }
       link.click();
     } catch (err) {
       console.error('Error saving image:', err);
-      alert('Failed to save image: ' + err.message);
+      showAlert({ title: 'Export Failed', message: 'Failed to save image: ' + err.message, type: 'error' });
     } finally {
       setIsExporting(false);
     }
@@ -367,7 +371,7 @@ export default function Billing({ setCurrentPage, records = [], inventory = [] }
   // ── Save as PDF (80mm Thermal Size) ──
   const handleSaveAsPDF = async () => {
     if (billingItems.length === 0 && !(parseFloat(doctorFee) > 0)) {
-      return alert('Add at least one item or doctor fee first.');
+      return showAlert({ title: 'Empty Bill', message: 'Add at least one item or doctor fee first.', type: 'warning' });
     }
     const element = receiptRef.current;
     if (!element) return;
@@ -395,7 +399,7 @@ export default function Billing({ setCurrentPage, records = [], inventory = [] }
       pdf.save(`Bill_${safeName}_${Date.now()}.pdf`);
     } catch (err) {
       console.error('Error saving PDF:', err);
-      alert('Failed to save PDF: ' + err.message);
+      showAlert({ title: 'Export Failed', message: 'Failed to save PDF: ' + err.message, type: 'error' });
     } finally {
       setIsExporting(false);
     }
@@ -404,7 +408,7 @@ export default function Billing({ setCurrentPage, records = [], inventory = [] }
   // ── Save Bill to Firestore ──
   const handleSaveBill = async () => {
     if (billingItems.length === 0 && !(parseFloat(doctorFee) > 0)) {
-      return alert('Add at least one item or doctor fee before saving.');
+      return showAlert({ title: 'Empty Bill', message: 'Add at least one item or doctor fee before saving.', type: 'warning' });
     }
 
     setSavingBill(true);
@@ -421,13 +425,13 @@ export default function Billing({ setCurrentPage, records = [], inventory = [] }
         createdAt: new Date().toISOString(),
       };
 
-      const docRef = await addDoc(collection(db, 'posBills'), billData);
+      const docRef = await addDoc(clinicCollection(clinicId, 'posBills'), billData);
       const savedWithId = { id: docRef.id, ...billData };
       setSavedBills((prev) => [savedWithId, ...prev]);
-      alert('Bill saved successfully! You can reprint it anytime from "Saved Bills".');
+      toast('Bill saved! You can reprint anytime from "Saved Bills".', 'success');
     } catch (err) {
       console.error('Error saving bill:', err);
-      alert('Failed to save bill: ' + err.message);
+      showAlert({ title: 'Save Failed', message: 'Failed to save bill: ' + err.message, type: 'error' });
     } finally {
       setSavingBill(false);
     }
@@ -462,13 +466,20 @@ export default function Billing({ setCurrentPage, records = [], inventory = [] }
   // ── Delete a saved bill ──
   const deleteSavedBill = async (id, e) => {
     e.stopPropagation();
-    if (!window.confirm('Delete this saved bill?')) return;
+    const ok = await showConfirm({
+      title: 'Delete Saved Bill?',
+      message: 'Remove this saved bill permanently?',
+      confirmText: 'Delete',
+      danger: true,
+    });
+    if (!ok) return;
     try {
-      await deleteDoc(doc(db, 'posBills', id));
+      await deleteDoc(clinicDoc(clinicId, 'posBills', id));
       setSavedBills((prev) => prev.filter((b) => b.id !== id));
+      toast('Saved bill deleted.', 'info');
     } catch (err) {
       console.error('Error deleting bill:', err);
-      alert('Failed to delete bill.');
+      showAlert({ title: 'Delete Failed', message: 'Failed to delete bill.', type: 'error' });
     }
   };
 
@@ -503,16 +514,21 @@ export default function Billing({ setCurrentPage, records = [], inventory = [] }
   }, [filteredSavedBills, savedPage]);
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 p-3 sm:p-6 pb-36 sm:pb-48">
+    <div className="p-3 sm:p-5 lg:p-6 pb-24">
       <PrintStyles />
 
-      <div className="w-full bg-white rounded-lg shadow-lg p-4 sm:p-6 pb-12 sm:pb-16 mb-8">
+      <div className="w-full bg-white rounded-2xl shadow-sm border border-teal-100 p-4 sm:p-6 pb-12 sm:pb-16 mb-8">
         {/* Header */}
-        <div className="flex flex-col sm:flex-row justify-between items-center mb-6 gap-4">
+        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-6 gap-4">
           <div className="flex items-center gap-3">
-            <h1 className="text-2xl sm:text-4xl font-bold bg-gradient-to-r from-indigo-600 to-pink-600 bg-clip-text text-transparent">
-              POS Billing
-            </h1>
+            <div className="p-2.5 rounded-xl bg-gradient-to-br from-[#0a4a6e] to-[#009999] text-white shadow-sm">
+              <Printer size={24} />
+            </div>
+            <div>
+              <h1 className="text-xl sm:text-2xl font-extrabold text-[#0a2e52]">
+                POS Billing
+              </h1>
+            </div>
           </div>
 
           <div className="flex flex-wrap gap-2">
@@ -521,21 +537,15 @@ export default function Billing({ setCurrentPage, records = [], inventory = [] }
                 setSavedPage(1);
                 setShowSavedModal(true);
               }}
-              className="bg-indigo-600 text-white px-3 sm:px-4 py-2 rounded-md hover:bg-indigo-700 text-sm font-semibold flex items-center gap-1.5 transition-all shadow"
+              className="bg-[#009999] text-white px-4 py-2 rounded-xl hover:bg-[#007f7f] text-xs sm:text-sm font-bold flex items-center gap-1.5 transition-all shadow-xs"
             >
-              <Clock size={16} /> Saved Bills ({savedBills.length})
+              <Clock size={15} /> Saved Bills ({savedBills.length})
             </button>
             <button
               onClick={clearBill}
-              className="bg-gray-500 text-white px-3 sm:px-4 py-2 rounded-md hover:bg-gray-600 text-sm transition-all"
+              className="bg-slate-200 text-slate-700 px-4 py-2 rounded-xl hover:bg-slate-300 text-xs sm:text-sm font-bold transition-all"
             >
               Clear
-            </button>
-            <button
-              onClick={() => setCurrentPage('home')}
-              className="bg-gray-700 text-white px-3 sm:px-4 py-2 rounded-md hover:bg-gray-800 flex items-center gap-1.5 text-sm transition-all"
-            >
-              <ArrowLeft size={16} /> Home
             </button>
           </div>
         </div>

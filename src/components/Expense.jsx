@@ -1,24 +1,17 @@
 // src/components/Expense.jsx
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
-  Plus, X, TrendingUp, DollarSign, TrendingDown, Wallet,
-  Package, Calculator, ArrowLeft, Edit2, Filter, ChevronLeft,
-  ChevronRight, Calendar, Save
+  Plus, X, DollarSign, TrendingDown, Wallet,
+  Edit2, ChevronLeft, ChevronRight, Save
 } from 'lucide-react';
-import { collection, addDoc, getDocs, doc, deleteDoc, updateDoc, query, orderBy, where, limit, startAfter, getCountFromServer } from 'firebase/firestore';
-import { db } from '../utils/firebase';
-import { calculateRecordTotals } from '../utils/calculations';
+import { addDoc, getDocs, deleteDoc, updateDoc, query, orderBy, clinicCollection, clinicDoc } from '../utils/firebase';
+import { useAuth } from '../context/AuthContext';
+import { useDialog } from '../context/DialogContext';
+import { formatDateDDMMMYYYY } from '../utils/dateUtils';
+import DateInput from './DateInput';
 
 // Helper functions
-const formatDate = (isoString) => {
-  if (!isoString) return '—';
-  const date = new Date(isoString);
-  return date.toLocaleDateString('en-GB', {
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric',
-  });
-};
+const formatDate = (isoString) => formatDateDDMMMYYYY(isoString);
 
 const getTodayDate = () => {
   const today = new Date();
@@ -69,6 +62,7 @@ function StatsCard({ title, value, isCurrency = false, icon: Icon, color = 'purp
 
 // Edit Modal Component
 function EditModal({ isOpen, onClose, item, type, onSave }) {
+  const { showAlert } = useDialog();
   const [name, setName] = useState('');
   const [amount, setAmount] = useState('');
   const [date, setDate] = useState('');
@@ -88,9 +82,9 @@ function EditModal({ isOpen, onClose, item, type, onSave }) {
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    if (!name.trim()) return alert('Please enter name');
-    if (!amount || parseFloat(amount) <= 0) return alert('Please enter valid amount');
-    if (!date) return alert('Please select date');
+    if (!name.trim()) return showAlert({ title: 'Required', message: 'Please enter name.', type: 'warning' });
+    if (!amount || parseFloat(amount) <= 0) return showAlert({ title: 'Invalid Amount', message: 'Please enter valid amount.', type: 'warning' });
+    if (!date) return showAlert({ title: 'Required', message: 'Please select date.', type: 'warning' });
 
     onSave({
       name: name.trim(),
@@ -141,24 +135,22 @@ function EditModal({ isOpen, onClose, item, type, onSave }) {
               <label className="block text-sm font-medium text-gray-700 mb-1">
                 Date <span className="text-red-500">*</span>
               </label>
-              <input
-                type="date"
+              <DateInput
                 value={date}
-                onChange={(e) => setDate(e.target.value)}
-                className="w-full px-3 py-2 border rounded-md focus:ring-2 focus:ring-indigo-500"
+                onChange={(val) => setDate(val)}
               />
             </div>
             <div className="flex gap-3 pt-4">
               <button
                 type="button"
                 onClick={onClose}
-                className="flex-1 py-2 rounded-lg bg-gray-100 text-gray-600 hover:bg-gray-200 transition-all"
+                className="flex-1 py-2 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200 transition-all font-semibold"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="flex-1 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-all flex items-center justify-center gap-2"
+                className="flex-1 py-2 rounded-lg bg-[#009999] text-white hover:bg-[#007f7f] transition-all flex items-center justify-center gap-2 font-bold"
               >
                 <Save size={16} /> Save Changes
               </button>
@@ -192,20 +184,24 @@ export default function Expense({ setCurrentPage, records }) {
   const [expenseAmount, setExpenseAmount] = useState('');
 
   // Edit states
+  const { clinicId } = useAuth();
+  const { showAlert, showConfirm, toast } = useDialog();
+
   const [editingItem, setEditingItem] = useState(null);
   const [editType, setEditType] = useState(null);
   const [showEditModal, setShowEditModal] = useState(false);
 
-  // Load all data from Firestore
+  // Load all data from Firestore scoped to clinicId
   useEffect(() => {
+    if (!clinicId) return;
     const fetchData = async () => {
       try {
-        const incomesQuery = query(collection(db, 'otherIncomes'), orderBy('createdAt', 'desc'));
+        const incomesQuery = query(clinicCollection(clinicId, 'otherIncomes'), orderBy('createdAt', 'desc'));
         const incomesSnapshot = await getDocs(incomesQuery);
         const incomesData = incomesSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
         setAllIncomes(incomesData);
 
-        const expensesQuery = query(collection(db, 'expenses'), orderBy('createdAt', 'desc'));
+        const expensesQuery = query(clinicCollection(clinicId, 'expenses'), orderBy('createdAt', 'desc'));
         const expensesSnapshot = await getDocs(expensesQuery);
         const expensesData = expensesSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
         setAllExpenses(expensesData);
@@ -216,7 +212,7 @@ export default function Expense({ setCurrentPage, records }) {
       }
     };
     fetchData();
-  }, []);
+  }, [clinicId]);
 
   // Filter data based on selected filter type
   useEffect(() => {
@@ -256,33 +252,13 @@ export default function Expense({ setCurrentPage, records }) {
     return expenses.slice(start, end);
   }, [expenses, expensePage]);
 
-  // Calculate totals
-  const medicalTotals = useMemo(() => {
-    let medicineCost = 0;
-    let medicineSale = 0;
-    let doctorFees = 0;
-
-    records.forEach(record => {
-      const recordTotals = calculateRecordTotals(record);
-      medicineCost += recordTotals.medicineCost;
-      medicineSale += recordTotals.medicineSale;
-      doctorFees += parseFloat(record.doctorFees || 0);
-    });
-
-    const medicineProfit = medicineSale - medicineCost;
-    const totalProfit = medicineProfit + doctorFees;
-
-    return { medicineCost, medicineProfit, doctorFees, totalProfit };
-  }, [records]);
-
   const totalOtherIncome = incomes.reduce((sum, income) => sum + parseFloat(income.amount || 0), 0);
   const totalExpenses = expenses.reduce((sum, expense) => sum + parseFloat(expense.amount || 0), 0);
-  const cashInHand = medicalTotals.totalProfit + totalOtherIncome - totalExpenses;
 
   // Add Income
   const addIncome = async () => {
-    if (!incomeName.trim()) return alert('Please enter income name');
-    if (!incomeAmount || parseFloat(incomeAmount) <= 0) return alert('Please enter a valid income amount');
+    if (!incomeName.trim()) return showAlert({ title: 'Required', message: 'Please enter income name.', type: 'warning' });
+    if (!incomeAmount || parseFloat(incomeAmount) <= 0) return showAlert({ title: 'Invalid Amount', message: 'Please enter a valid income amount.', type: 'warning' });
 
     try {
       const newIncome = {
@@ -291,53 +267,59 @@ export default function Expense({ setCurrentPage, records }) {
         createdAt: new Date().toISOString(),
       };
 
-      const docRef = await addDoc(collection(db, 'otherIncomes'), newIncome);
+      const docRef = await addDoc(clinicCollection(clinicId, 'otherIncomes'), newIncome);
       const incomeWithId = { ...newIncome, id: docRef.id };
 
       setAllIncomes(prev => [incomeWithId, ...prev]);
       setIncomeName('');
       setIncomeAmount('');
-      alert('Income added successfully!');
+      toast('Income added successfully!', 'success');
     } catch (error) {
       console.error('Error adding income:', error);
-      alert('Failed to add income: ' + error.message);
+      showAlert({ title: 'Error', message: 'Failed to add income: ' + error.message, type: 'error' });
     }
   };
 
   // Delete Income
   const deleteIncome = async (id) => {
-    if (!window.confirm('Are you sure you want to delete this income?')) return;
+    const ok = await showConfirm({
+      title: 'Delete Income?',
+      message: 'Are you sure you want to delete this income entry?',
+      confirmText: 'Delete',
+      danger: true,
+    });
+    if (!ok) return;
 
     try {
-      await deleteDoc(doc(db, 'otherIncomes', id));
+      await deleteDoc(clinicDoc(clinicId, 'otherIncomes', id));
       setAllIncomes(prev => prev.filter(income => income.id !== id));
-      alert('Income deleted successfully!');
+      toast('Income deleted!', 'info');
     } catch (error) {
       console.error('Error deleting income:', error);
-      alert('Failed to delete income: ' + error.message);
+      showAlert({ title: 'Error', message: 'Failed to delete income: ' + error.message, type: 'error' });
     }
   };
 
   // Edit Income
   const editIncome = async (id, updatedData) => {
     try {
-      await updateDoc(doc(db, 'otherIncomes', id), updatedData);
+      await updateDoc(clinicDoc(clinicId, 'otherIncomes', id), updatedData);
       setAllIncomes(prev => prev.map(income =>
         income.id === id ? { ...income, ...updatedData } : income
       ));
-      alert('Income updated successfully!');
+      toast('Income updated successfully!', 'success');
       setShowEditModal(false);
       setEditingItem(null);
     } catch (error) {
       console.error('Error updating income:', error);
-      alert('Failed to update income: ' + error.message);
+      showAlert({ title: 'Error', message: 'Failed to update income: ' + error.message, type: 'error' });
     }
   };
 
   // Add Expense
   const addExpense = async () => {
-    if (!expenseName.trim()) return alert('Please enter expense name');
-    if (!expenseAmount || parseFloat(expenseAmount) <= 0) return alert('Please enter a valid expense amount');
+    if (!expenseName.trim()) return showAlert({ title: 'Required', message: 'Please enter expense name.', type: 'warning' });
+    if (!expenseAmount || parseFloat(expenseAmount) <= 0) return showAlert({ title: 'Invalid Amount', message: 'Please enter a valid expense amount.', type: 'warning' });
 
     try {
       const newExpense = {
@@ -346,46 +328,52 @@ export default function Expense({ setCurrentPage, records }) {
         createdAt: new Date().toISOString(),
       };
 
-      const docRef = await addDoc(collection(db, 'expenses'), newExpense);
+      const docRef = await addDoc(clinicCollection(clinicId, 'expenses'), newExpense);
       const expenseWithId = { ...newExpense, id: docRef.id };
 
       setAllExpenses(prev => [expenseWithId, ...prev]);
       setExpenseName('');
       setExpenseAmount('');
-      alert('Expense added successfully!');
+      toast('Expense added successfully!', 'success');
     } catch (error) {
       console.error('Error adding expense:', error);
-      alert('Failed to add expense: ' + error.message);
+      showAlert({ title: 'Error', message: 'Failed to add expense: ' + error.message, type: 'error' });
     }
   };
 
   // Delete Expense
   const deleteExpense = async (id) => {
-    if (!window.confirm('Are you sure you want to delete this expense?')) return;
+    const ok = await showConfirm({
+      title: 'Delete Expense?',
+      message: 'Are you sure you want to delete this expense entry?',
+      confirmText: 'Delete',
+      danger: true,
+    });
+    if (!ok) return;
 
     try {
-      await deleteDoc(doc(db, 'expenses', id));
+      await deleteDoc(clinicDoc(clinicId, 'expenses', id));
       setAllExpenses(prev => prev.filter(expense => expense.id !== id));
-      alert('Expense deleted successfully!');
+      toast('Expense deleted!', 'info');
     } catch (error) {
       console.error('Error deleting expense:', error);
-      alert('Failed to delete expense: ' + error.message);
+      showAlert({ title: 'Error', message: 'Failed to delete expense: ' + error.message, type: 'error' });
     }
   };
 
   // Edit Expense
   const editExpense = async (id, updatedData) => {
     try {
-      await updateDoc(doc(db, 'expenses', id), updatedData);
+      await updateDoc(clinicDoc(clinicId, 'expenses', id), updatedData);
       setAllExpenses(prev => prev.map(expense =>
         expense.id === id ? { ...expense, ...updatedData } : expense
       ));
-      alert('Expense updated successfully!');
+      toast('Expense updated successfully!', 'success');
       setShowEditModal(false);
       setEditingItem(null);
     } catch (error) {
       console.error('Error updating expense:', error);
-      alert('Failed to update expense: ' + error.message);
+      showAlert({ title: 'Error', message: 'Failed to update expense: ' + error.message, type: 'error' });
     }
   };
 
@@ -393,9 +381,9 @@ export default function Expense({ setCurrentPage, records }) {
   const FilterButton = ({ type, label }) => (
     <button
       onClick={() => setFilterType(type)}
-      className={`px-3 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-semibold transition-all ${filterType === type
-          ? 'bg-indigo-600 text-white shadow-md'
-          : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+      className={`px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-xs sm:text-sm font-bold transition-all ${filterType === type
+          ? 'bg-[#009999] text-white shadow-sm'
+          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
         }`}
     >
       {label}
@@ -404,100 +392,53 @@ export default function Expense({ setCurrentPage, records }) {
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 flex items-center justify-center p-4">
+      <div className="p-12 flex items-center justify-center">
         <div className="text-center">
-          <div className="animate-spin rounded-full h-12 w-12 sm:h-16 sm:w-16 border-b-2 border-indigo-600 mx-auto mb-4"></div>
-          <p className="text-gray-600">Loading Expense Data...</p>
+          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-[#009999] mx-auto mb-4"></div>
+          <p className="text-slate-600 text-sm font-semibold">Loading Expense Data...</p>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 p-3 sm:p-6">
-      <div className="w-full bg-white rounded-lg shadow-lg p-4 sm:p-6">
-        {/* Header */}
-        <div className="flex flex-col sm:flex-row justify-between items-center mb-6 gap-4">
-          <h1 className="text-2xl sm:text-4xl font-bold bg-gradient-to-r from-indigo-600 to-pink-600 bg-clip-text text-transparent text-center sm:text-left">
-            Expense Management
-          </h1>
-          <button
-            onClick={() => setCurrentPage('home')}
-            className="bg-gray-600 text-white px-3 sm:px-4 py-1.5 sm:py-2 rounded-md hover:bg-gray-700 flex items-center gap-2 text-sm sm:text-base transition-all active:scale-95"
-          >
-            <ArrowLeft size={16} sm:size={18} /> Back to Home
-          </button>
-        </div>
-
-        {/* Filter Section */}
-        <div className="mb-6">
-          <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 mb-4">
-            <div className="flex items-center gap-2">
-              <Filter size={18} className="text-gray-600" />
-              <span className="text-sm font-semibold text-gray-700">Filter by:</span>
+    <div className="p-3 sm:p-5 lg:p-6">
+      <div className="w-full bg-white rounded-2xl shadow-sm border border-teal-100 p-4 sm:p-6">
+        {/* Header with Filter Tabs Inline */}
+        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-6 gap-4">
+          <div className="flex items-center gap-3">
+            <div className="p-2.5 rounded-xl bg-gradient-to-br from-[#0a4a6e] to-[#009999] text-white shadow-sm">
+              <Wallet size={24} />
             </div>
-            <div className="flex flex-wrap gap-2">
-              <FilterButton type="today" label="Today" />
-              <FilterButton type="week" label="Last 7 Days" />
-              <FilterButton type="month" label="Last 30 Days" />
-              <FilterButton type="all" label="All Time" />
-            </div>
+            <h1 className="text-xl sm:text-2xl font-extrabold text-[#0a2e52]">
+              Expense Management
+            </h1>
           </div>
 
-          {/* Filter info */}
-          <div className="text-xs sm:text-sm text-gray-500 bg-gray-50 rounded-lg px-3 py-2">
-            Showing: {filterType === 'today' ? "Today's records" :
-              filterType === 'week' ? "Last 7 days records" :
-                filterType === 'month' ? "Last 30 days records" :
-                  "All time records"}
-            {filterType !== 'all' && (
-              <span className="ml-2 font-semibold text-indigo-600">
-                ({incomes.length + expenses.length} entries)
-              </span>
-            )}
+          <div className="flex flex-wrap gap-2">
+            <FilterButton type="today" label="Today" />
+            <FilterButton type="week" label="Last 7 Days" />
+            <FilterButton type="month" label="Last 30 Days" />
+            <FilterButton type="all" label="All Time" />
           </div>
         </div>
 
-        {/* Financial Overview - Responsive */}
-        <div className="mb-8">
-          <h2 className="text-xl sm:text-2xl font-bold text-gray-800 mb-4">Financial Overview</h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4">
-            <StatsCard
-              title="Total Profit (Medical)"
-              value={medicalTotals.totalProfit}
-              isCurrency
-              icon={TrendingUp}
-              color="purple"
-            />
-            <StatsCard
-              title="Other Income"
-              value={totalOtherIncome}
-              isCurrency
-              icon={DollarSign}
-              color="emerald"
-            />
-            <StatsCard
-              title="Total Revenue"
-              value={medicalTotals.totalProfit + totalOtherIncome}
-              isCurrency
-              icon={TrendingUp}
-              color="blue"
-            />
-            <StatsCard
-              title="Total Expenses"
-              value={totalExpenses}
-              isCurrency
-              icon={TrendingDown}
-              color="red"
-            />
-            <StatsCard
-              title="Cash in Hand"
-              value={cashInHand}
-              isCurrency
-              icon={Wallet}
-              color="teal"
-            />
-          </div>
+        {/* Expense Summary Cards (Expense & Other Income Only) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4 mb-6">
+          <StatsCard
+            title="Total Expenses"
+            value={totalExpenses}
+            isCurrency
+            icon={TrendingDown}
+            color="red"
+          />
+          <StatsCard
+            title="Other Income"
+            value={totalOtherIncome}
+            isCurrency
+            icon={DollarSign}
+            color="emerald"
+          />
         </div>
 
         {/* Add Income Section - Responsive */}
@@ -744,61 +685,7 @@ export default function Expense({ setCurrentPage, records }) {
           )}
         </div>
 
-        {/* Detailed Breakdown - Responsive */}
-        <div className="bg-gradient-to-r from-indigo-50 to-purple-50 border-2 border-indigo-200 rounded-lg p-4 sm:p-6">
-          <h2 className="text-lg sm:text-xl font-bold text-indigo-800 mb-4">Detailed Breakdown</h2>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6">
-            <div className="bg-white rounded-lg p-3 sm:p-4 shadow">
-              <h3 className="text-base sm:text-lg font-semibold text-gray-800 mb-3 flex items-center gap-2">
-                <Package size={18} sm:size={20} className="text-purple-600" />
-                Medical Profit Components
-              </h3>
-              <div className="space-y-2 text-sm sm:text-base">
-                <div className="flex justify-between">
-                  <span className="text-gray-600">Medicine Cost:</span>
-                  <span className="font-semibold text-red-600">-₨{medicalTotals.medicineCost.toFixed(2)}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-gray-600">Medicine Profit:</span>
-                  <span className="font-semibold text-green-600">₨{medicalTotals.medicineProfit.toFixed(2)}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-gray-600">Doctor Fees:</span>
-                  <span className="font-semibold text-blue-600">₨{medicalTotals.doctorFees.toFixed(2)}</span>
-                </div>
-                <div className="flex justify-between pt-2 border-t-2 border-purple-200">
-                  <span className="font-bold text-gray-800">Total Medical Profit:</span>
-                  <span className="font-bold text-purple-600">₨{medicalTotals.totalProfit.toFixed(2)}</span>
-                </div>
-              </div>
-            </div>
-
-            <div className="bg-white rounded-lg p-3 sm:p-4 shadow">
-              <h3 className="text-base sm:text-lg font-semibold text-gray-800 mb-3 flex items-center gap-2">
-                <Calculator size={18} sm:size={20} className="text-teal-600" />
-                Final Calculation
-              </h3>
-              <div className="space-y-2 text-sm sm:text-base">
-                <div className="flex justify-between">
-                  <span className="text-gray-600">Medical Profit:</span>
-                  <span className="font-semibold text-purple-600">₨{medicalTotals.totalProfit.toFixed(2)}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-gray-600">Other Income:</span>
-                  <span className="font-semibold text-green-600">+₨{totalOtherIncome.toFixed(2)}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-gray-600">Total Expenses:</span>
-                  <span className="font-semibold text-red-600">-₨{totalExpenses.toFixed(2)}</span>
-                </div>
-                <div className="flex justify-between pt-2 border-t-2 border-teal-200">
-                  <span className="font-bold text-gray-800">Cash in Hand:</span>
-                  <span className="font-bold text-teal-600 text-base sm:text-xl">₨{cashInHand.toFixed(2)}</span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+        {/* End of Expense Management */}
       </div>
 
       {/* Edit Modal */}
