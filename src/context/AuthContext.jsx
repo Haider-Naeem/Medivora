@@ -16,7 +16,12 @@ import {
 import { getClinicPlanInfo } from '../utils/pricing';
 import { useDialog } from './DialogContext';
 
-const AuthContext = createContext(null);
+const AuthContext = (import.meta.hot && import.meta.hot.data.AuthContext) || createContext(null);
+if (import.meta.hot) {
+  import.meta.hot.dispose((data) => {
+    data.AuthContext = AuthContext;
+  });
+}
 
 const SESSION_STORAGE_KEY = 'medivora_session_v1';
 const ACTIVE_DR_STORAGE_PREFIX = 'medivora_active_dr_';

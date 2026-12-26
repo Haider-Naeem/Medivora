@@ -10,7 +10,12 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 
-const DialogContext = createContext(null);
+const DialogContext = (import.meta.hot && import.meta.hot.data.DialogContext) || createContext(null);
+if (import.meta.hot) {
+  import.meta.hot.dispose((data) => {
+    data.DialogContext = DialogContext;
+  });
+}
 
 // Imperative bridge for utility functions outside React components (e.g. calculations.js)
 export const globalDialog = {
@@ -140,8 +145,8 @@ export function DialogProvider({ children }) {
     <DialogContext.Provider value={{ showAlert, showConfirm, toast: addToast }}>
       {children}
 
-      {/* Custom Toast Stack */}
-      <div className="fixed top-4 right-4 z-[90] flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)] pointer-events-none">
+      {/* Custom Toast Stack: bottom-centered on mobile so it never covers header/logo, top-right on desktop */}
+      <div className="fixed bottom-4 left-1/2 -translate-x-1/2 sm:bottom-auto sm:top-4 sm:left-auto sm:right-4 sm:translate-x-0 z-[90] flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)] pointer-events-none">
         {toasts.map((t) => (
           <div
             key={t.id}
@@ -181,7 +186,7 @@ export function DialogProvider({ children }) {
       {/* Custom Modal Dialog (Alert / Confirm) */}
       {modal && (
         <div
-          className="fixed inset-0 z-[100] bg-[#073049]/60 backdrop-blur-xs flex items-center justify-center p-4"
+          className="fixed inset-0 z-[100] bg-[#073049]/60 backdrop-blur-sm flex items-center justify-center p-4"
           onClick={() => (modal.kind === 'confirm' ? handleClose(false) : handleClose(true))}
         >
           <div

@@ -216,7 +216,7 @@ export default function AppShell({ currentTab, setCurrentTab, children }) {
       {/* Mobile Slide-Out Sidebar */}
       {mobileMenuOpen && (
         <div
-          className="fixed inset-0 z-50 lg:hidden bg-[#073049]/60 backdrop-blur-xs flex"
+          className="fixed inset-0 z-50 lg:hidden bg-[#073049]/60 backdrop-blur-sm flex"
           onClick={() => setMobileMenuOpen(false)}
         >
           <div className="w-64 h-full shadow-2xl" onClick={(e) => e.stopPropagation()}>
